@@ -24,7 +24,7 @@
     "build:e2e": "pnpm plugin:build && electron-vite build --mode verification",
     "test:e2e": "pnpm build:e2e && node scripts/electron.mjs",
     "build": "pnpm plugin:build && pnpm typecheck && electron-vite build",
-    "package": "pnpm build && electron-builder --dir",
+    "package": "pnpm build && electron-builder --dir && node scripts/check-release.mjs",
     "verify": "pnpm typecheck && pnpm plugin:check && pnpm test",
     "verify:full": "pnpm verify && pnpm test:e2e && pnpm package",
     "verify:release": "pnpm verify:full && pnpm test:dev startup plugins && pnpm test:packaged startup offline interchange plugins",

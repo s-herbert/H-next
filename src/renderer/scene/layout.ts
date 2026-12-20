@@ -67,6 +67,53 @@ export function createLayout(
     s.line.words.push(word)
   }
   const segmenter = new Intl.Segmenter()
+  type Fragment = { text: string; width: number; end: number }
+  let openRun: { token: string; style: string; parts: Fragment[] } | undefined
+  function wrap(token: string, style: string) {
+    // Scripts without spaces can arrive as one growing token. A combining
+    // character can affect the last line break, so keep two fragments editable.
+    const prior = openRun
+    const parts =
+      prior && prior.style === style && token.startsWith(prior.token)
+        ? prior.parts.slice(0, -2)
+        : []
+    const start = parts.at(-1)?.end ?? 0
+    const rest = token.slice(start)
+    ctx.font = style
+    const width = ctx.measureText(rest).width
+    if (width <= max) {
+      parts.push({ text: rest, width, end: token.length })
+      openRun = undefined
+      return parts
+    }
+    let from = 0,
+      legal = 0,
+      phrase = 0,
+      previous = ''
+    const take = (end: number) => {
+      const text = rest.slice(from, end)
+      parts.push({ text, width: ctx.measureText(text).width, end: start + end })
+      from = end
+    }
+    for (const { segment, index } of segmenter.segment(rest)) {
+      // Avoid stranding terminal punctuation or an opening quote at a line break.
+      if (
+        !/^[、。，．！？：；」』》）】…’”.,!?:;)]/u.test(segment) &&
+        !/[「『《（【‘“(]$/u.test(previous)
+      ) {
+        legal = index
+        if (/[、。，．！？；]$/u.test(previous)) phrase = index
+      }
+      if (index > from && ctx.measureText(rest.slice(from, index + segment.length)).width > max) {
+        const cut = phrase - from >= (index - from) * 0.5 ? phrase : legal > from ? legal : index
+        take(cut)
+      }
+      previous = segment
+    }
+    if (from < rest.length) take(rest.length)
+    openRun = { token, style, parts }
+    return parts
+  }
   function consume(s: Flow, chunk: string) {
     if (chunk.includes('\n')) {
       push(s)
@@ -80,21 +127,8 @@ export function createLayout(
     if ((chunk.replaceAll('**', '').match(/\*/g)?.length ?? 0) % 2) s.emphasis = !s.emphasis
     if (!token) return
     const index = s.index++
-    ctx.font = style
-    const measure = (word: string) => ctx.measureText(word).width
-    const width = measure(token)
-    if (width <= max) add(s, { text: token, width, index, style, emphasis })
-    else {
-      let part = ''
-      for (const { segment } of segmenter.segment(token)) {
-        if (part && measure(part + segment) > max) {
-          add(s, { text: part, width: measure(part), index, style, emphasis })
-          part = ''
-        }
-        part += segment
-      }
-      if (part) add(s, { text: part, width: measure(part), index, style, emphasis })
-    }
+    for (const { text, width } of wrap(token, style))
+      add(s, { text, width, index, style, emphasis })
   }
   let flow = blank(),
     committed = 0,
@@ -105,6 +139,7 @@ export function createLayout(
     if (!text.startsWith(previous)) {
       flow = blank()
       committed = 0
+      openRun = undefined
     }
     const tail = text.slice(committed)
     let until = tail.length,

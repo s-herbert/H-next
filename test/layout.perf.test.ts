@@ -1,3 +1,4 @@
+import { mkdirSync, writeFileSync } from 'node:fs'
 import { createLayout } from '../src/renderer/scene/layout'
 import { defaults } from '../src/shared/settings'
 
@@ -44,4 +45,54 @@ test('1000 streamed words are measured once each and repeated highlighting costs
   expect(append(text)).toBe(pages)
   expect(c.measureText).toHaveBeenCalledTimes(1001)
   expect(pages.pages.length).toBeGreaterThan(40)
+})
+
+test('streams unbroken CJK runs and graphemes without repeatedly measuring completed lines', () => {
+  let measures = 0
+  const ctx = {
+    font: '',
+    measureText(text: string) {
+      measures++
+      return { width: Array.from(text).length * 13 }
+    },
+  } as unknown as CanvasRenderingContext2D
+  const append = createLayout(ctx, 380, 250, defaults.display)
+  let text = '*'
+  for (let n = 0; n < 1000; n++) {
+    text += '昨日星の海'[n % 5]
+    append(text)
+  }
+  const count = measures
+  for (const suffix of ['👩', '‍', '🚀', '*', ' finish', '\nNew text.']) {
+    text += suffix
+    expect(append(text)).toEqual(setup()(text))
+  }
+  mkdirSync('artifacts/perf', { recursive: true })
+  writeFileSync(
+    'artifacts/perf/layout.json',
+    JSON.stringify({ cjkCharacters: 1000, canvasMeasurements: count }, null, 2) + '\n',
+  )
+  expect(count).toBeLessThan(50000)
+})
+
+test('keeps closing punctuation with its preceding character across streamed lines', () => {
+  const append = setup()
+  let text = ''
+  for (const chunk of [
+    '月'.repeat(22),
+    '。',
+    '星'.repeat(17) + '「',
+    '川'.repeat(21),
+    '」雨。',
+    '遠くの海。'.repeat(30),
+  ]) {
+    text += chunk
+    const result = append(text)
+    expect(result).toEqual(setup()(text))
+    const parts = result.pages.flatMap((page) =>
+      page.lines.flatMap((line) => line.words.map((w) => w.text)),
+    )
+    expect(parts.join('')).toBe(text)
+    expect(parts.every((part) => !/^[。」]/u.test(part))).toBe(true)
+  }
 })

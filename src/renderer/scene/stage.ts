@@ -232,7 +232,10 @@ export function createStage(
     if (inspector.pages !== pages || inspector.page !== page) report(page, pages)
     inspector.page = page
     inspector.pages = pages
-    inspector.visible = view.lines.map((l) => l.words.map((word) => word.text).join(' ')).join(' ')
+    inspector.visible = view.lines
+      .flatMap((l) => l.words)
+      .map((word, i, all) => (i > 0 && all[i - 1].index !== word.index ? ' ' : '') + word.text)
+      .join('')
     inspector.highlight = v.highlight
     if (!view.lines.length) {
       current.count = 0

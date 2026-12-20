@@ -30,6 +30,51 @@ export function checks({ ready, send, expectMessage, shot, button }) {
   const close = (page) => click(page, 'Close panel')
   const panel = (page, name) => page.getByRole('dialog', { name, exact: true })
   return {
+    async paging({ launch }) {
+      const long =
+        'First page. ' + 'We followed the signal across the lake. '.repeat(19) + 'Last page.'
+      const cjk = '薄明の空にひとつずつ星が灯ります。'.repeat(28) + '月が昇る。'
+      await launch(
+        'pages',
+        {
+          replies: [
+            { chunks: long.match(/.{1,24}/gu), delayMs: 18 },
+            { chunks: cjk.match(/.{1,12}/gu), delayMs: 20 },
+          ],
+        },
+        async (page, app, path) => {
+          await ready(page)
+          await app.evaluate(({ BrowserWindow }) =>
+            BrowserWindow.getAllWindows()[0].setSize(820, 560),
+          )
+          await page.waitForFunction(() => innerWidth === 820)
+          const verifyPages = async (full, ending) => {
+            await page.waitForFunction((t) => window.__hn.content === t && !window.__hn.live, full)
+            await page.waitForFunction((end) => window.__hn.scene.visible.endsWith(end), ending)
+            const { page: last, pages, frames } = await page.evaluate(() => window.__hn.scene)
+            assert(pages > 2)
+            assert.equal(last, pages - 1)
+            await page.waitForFunction((f) => window.__hn.scene.frames > f + 20, frames)
+            const id = (await page.evaluate(() => window.presence.read())).active.id
+            await click(page, 'Previous page')
+            await page.waitForFunction((p) => window.__hn.scene.page === p, last - 1)
+            await click(page, 'Next page')
+            await page.waitForFunction((p) => window.__hn.scene.page === p, last)
+            assert.equal((await page.evaluate(() => window.presence.read())).active.id, id)
+            assert.equal(await page.evaluate(() => window.__hn.scene.pages), pages)
+          }
+          await send(page, 'A long message')
+          await verifyPages(long, 'Last page.')
+          await click(page, 'Retry')
+          await verifyPages(cjk, '月が昇る。')
+          const frame = await page.evaluate(() => window.__hn.scene.frames)
+          await page.waitForFunction((f) => window.__hn.scene.frames > f + 26, frame)
+          await shot(page, path('compact.png'))
+          await click(page, 'Previous alternative')
+          await page.waitForFunction((end) => window.__hn.scene.visible.endsWith(end), 'Last page.')
+        },
+      )
+    },
     async offline({ launch }) {
       await launch('offline', { demo: true }, async (page, app, path) => {
         await ready(page)
