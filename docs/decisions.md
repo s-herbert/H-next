@@ -32,7 +32,7 @@ Speech uses one queue. Each batch settles even if the renderer disappears or nev
 
 The composition keeps a single stage behind the conversation, cover, captions and navigation. The GL renderer uses a procedural night scene, glyph atlases and transition effects. Four packaged font families keep an offline launch reproducible. Separate audio and video decks support local playlists. A randomly named media URL authorizes range reads of each imported path. Removing a track revokes the mapping. Frame sharing, voice input, speech and network inference require explicit choices.
 
-The renderer receives snapshots and scoped events. The main process validates actions and the requesting frame. A request ID correlates a turn with its final refresh, preventing a late completion event from clearing a subsequent stream. Verification runs the real isolated app with synthetic providers and media. The six initial desktop workflows cover startup and persistence, branching, story editing, interchange, timed speech, and five video play/close cycles with source and playback inspection.
+The renderer receives snapshots and scoped events. The main process validates actions and the requesting frame. A request ID correlates a turn with its final refresh, preventing a late completion event from clearing a subsequent stream. Verification runs the real isolated app with synthetic providers and media. The [desktop workflows](verification.md#desktop-workflows) exercise the stage, persistence, playback, a local HTTP server and plugin lifecycle.
 
 ## Phase 4
 
@@ -49,6 +49,8 @@ The package test creates a separate hidden application under artifacts with the 
 JSONL imports run in a separate Electron utility process. It reads 64 KiB chunks, rejects invalid UTF-8 and limits input to 100 MiB. Rows, swipes, FTS entries and the local story prompt commit together. The main process keeps the old story open until that transaction finishes. Cancel stops the worker. Player position changes are buffered during the write. Removing the last message that references an image reclaims its bytes. An interrupted send can also leave an unattached image, so startup sweeps for orphans.
 
 A story selects its own prompt. Shared presets can be edited across stories. Imported chats get a local preset, so opening an existing conversation never substitutes the sample character into it. [SillyTavern's chat writer](https://github.com/SillyTavern/SillyTavern/blob/release/public/script.js#L6851-L6856) uses placeholder names in newer files. When the header lacks a usable participant, take the first named message of that role as the default. Each original speaker stays on their own message. A sidequest inherits the preset selection and a copy of any local prompt.
+
+A sidequest inherits the selected branch up to its anchor. Optional phase and message targets are available to prompts as `{{sq.name}}`, `{{sq.phases}}` and `{{sq.totalMsgs}}` alongside `{{sidequest}}`. They guide the story without forcing a cutoff. Returning without a summary pauses the thread. A reviewed summary adds or updates one checkpoint at the anchor. A completed sidequest tool remains effective if its provider follow-up fails.
 
 ### Requests and tools
 
