@@ -410,6 +410,17 @@ export function Quest() {
   const [text, set] = useState('')
   const [wait, pending] = useState(false)
   const link = state.sidequest
+  const [phases, setPhases] = useState('')
+  const [messages, setMessages] = useState('')
+  const valid = (text: string) => !text || (Number.isSafeInteger(+text) && +text > 0)
+  const targets = link
+    ? [
+        link.phases && link.phases + ' phases',
+        link.totalMsgs && 'about ' + link.totalMsgs + ' messages',
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : ''
   return (
     <Sheet title={link?.name ?? 'Start a sidequest'} eyebrow={link ? 'Sidequest' : 'New branch'}>
       <p>
@@ -439,6 +450,35 @@ export function Quest() {
           />
         </label>
       )}
+      {targets && <p>{targets}</p>}
+      {!link && (
+        <details className="group">
+          <summary>Optional plan</summary>
+          <div className="row">
+            <label className="field">
+              Phases
+              <input
+                type="number"
+                min="1"
+                step="1"
+                value={phases}
+                onChange={(e) => setPhases(e.target.value)}
+              />
+            </label>
+            <label className="field">
+              Target messages
+              <input
+                type="number"
+                min="1"
+                step="1"
+                value={messages}
+                onChange={(e) => setMessages(e.target.value)}
+              />
+            </label>
+          </div>
+          <p>Use these as cues in your prompt. You decide when to return.</p>
+        </details>
+      )}
       {link && (
         <button
           className="subtle"
@@ -456,8 +496,21 @@ export function Quest() {
       )}
       <button
         className="primary"
-        disabled={!text.trim() || (!link && !state.active) || wait}
-        onClick={() => void act({ type: link ? 'endSidequest' : 'startSidequest', text })}
+        disabled={
+          !text.trim() || (!link && (!state.active || !valid(phases) || !valid(messages))) || wait
+        }
+        onClick={() =>
+          link
+            ? void act({ type: 'endSidequest', text })
+            : void act({
+                type: 'startSidequest',
+                text,
+                plan: {
+                  phases: phases ? +phases : undefined,
+                  totalMsgs: messages ? +messages : undefined,
+                },
+              })
+        }
       >
         <GitFork size={16} />
         {link ? 'Save and return' : 'Start sidequest'}

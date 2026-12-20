@@ -2,7 +2,15 @@ import { actionKey, presetOf, profileOf, type Settings } from '../../shared/sett
 import type { Call, MediaRef, Message, Usage } from '../../shared/chat'
 import type { Conversations } from '../chat/conversations'
 import type { Lane } from '../playback/lane'
-import { expand, historyMessages, prompt, PrefixGuard, variables, type Variables } from './prompt'
+import {
+  expand,
+  historyMessages,
+  prompt,
+  questVariables,
+  PrefixGuard,
+  variables,
+  type Variables,
+} from './prompt'
 import type { Continuation, GenerationEvent, Model, Outcome, Tool } from './types'
 import { ToolBox, abortable, skipped } from './tools'
 
@@ -83,7 +91,7 @@ export class Turns {
     const overrides = new Map(presetOf(settings).overrides?.map((rule) => [actionKey(rule), rule]))
     const initial = {
       lastMessage: chat.active?.content ?? '',
-      sidequest: chat.sidequest?.name ?? '',
+      ...questVariables(chat.sidequest),
     }
     const resolveVariables = async () =>
       variables(settings, {
@@ -99,7 +107,7 @@ export class Turns {
       thinking = '',
       usage: Usage | undefined
     let batch: ReturnType<Lane['batch']> | undefined
-    let requested: string | undefined
+    let requested: Outcome['sidequest']
     const complete = () => ({ content, usage, thinking: thinking || undefined })
     try {
       event({ kind: 'started', messageId })
@@ -211,7 +219,6 @@ export class Turns {
         if (round + 1 === maxRounds) throw Error('Tool continuation limit reached')
       }
       chat.patch(messageId, { ...complete(), status: 'complete' })
-      if (requested) chat.startSidequest(requested)
     } catch (error) {
       batch?.terminate('cancelled')
       chat.patch(messageId, {
@@ -221,11 +228,14 @@ export class Turns {
       })
       if (!signal.aborted) {
         event({ kind: 'error', text: errorText(error) })
-        throw error
+        if (!requested) throw error
       }
     } finally {
       event({ kind: 'settled', messageId })
     }
+    // A model-only follow-up may fail after the action has already succeeded.
+    // Keep the launching reply on the parent and honor the accepted detour.
+    if (requested && !signal.aborted) chat.startSidequest(requested.name, requested)
   }
   private async perform(
     calls: Call[],

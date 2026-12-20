@@ -1,4 +1,4 @@
-import type { Call, MediaRef, Usage } from '../../shared/chat'
+import type { Call, MediaRef, SidequestPlan, Usage } from '../../shared/chat'
 import type { Profile } from '../../shared/settings'
 
 // Provider-only, bounded to the lifetime of a single generation.
@@ -36,7 +36,7 @@ export interface Outcome {
   text: string
   skipped?: 'cancelled' | 'speech-failed' | 'unavailable'
   image?: MediaRef
-  sidequest?: string
+  sidequest?: SidequestPlan & { name: string }
 }
 export type Tool = Description & {
   owner: string

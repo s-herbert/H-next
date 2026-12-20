@@ -8,6 +8,7 @@ import {
   type MediaRef,
   type Message,
   type Sidequest,
+  type SidequestPlan,
 } from '../../shared/chat'
 import { Repository, materialize } from './repository'
 import { Tree } from './tree'
@@ -251,11 +252,18 @@ export class Conversations extends Repository {
     }
     return branches.reverse().flat()
   }
-  startSidequest(name: string): Sidequest {
+  startSidequest(name: string, { phases, totalMsgs }: SidequestPlan = {}): Sidequest {
     if (!this.active || !name.trim())
       throw Error('Start from a message and give the sidequest a name')
     const info = blank(name.trim(), this.current.user, this.current.character)
-    const link = { id: info.id, origin: this.current.id, anchor: this.active.id, name: info.title }
+    const link = {
+      id: info.id,
+      origin: this.current.id,
+      anchor: this.active.id,
+      name: info.title,
+      phases,
+      totalMsgs,
+    }
     this.db.transaction(() => {
       this.insertConversation(info)
       this.db.run(
@@ -264,11 +272,13 @@ export class Conversations extends Repository {
         link.origin,
       )
       this.db.run(
-        'INSERT INTO sidequests(id,origin,anchor,name) VALUES(?,?,?,?)',
+        'INSERT INTO sidequests(id,origin,anchor,name,phases,total_msgs) VALUES(?,?,?,?,?,?)',
         link.id,
         link.origin,
         link.anchor,
         link.name,
+        phases ?? null,
+        totalMsgs ?? null,
       )
       this.db.write('current', info.id)
     })

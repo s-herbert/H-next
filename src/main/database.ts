@@ -15,6 +15,8 @@ const schema = [
     DELETE FROM images WHERE id=json_extract(old.image,'$.id')
     AND NOT EXISTS (SELECT 1 FROM messages WHERE image IS NOT NULL AND json_extract(image,'$.id')=images.id);
   END;`,
+  `ALTER TABLE sidequests ADD COLUMN phases INTEGER CHECK(phases>0);
+   ALTER TABLE sidequests ADD COLUMN total_msgs INTEGER CHECK(total_msgs>0);`,
 ]
 
 export class Database {

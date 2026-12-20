@@ -42,7 +42,17 @@ export const actionSchema: z.ZodType<Action> = z.discriminatedUnion('type', [
     ]),
     id,
   }),
-  z.object({ type: z.enum(['rename', 'startSidequest', 'endSidequest']), text }),
+  z.object({
+    type: z.literal('startSidequest'),
+    text,
+    plan: z
+      .object({
+        phases: z.number().int().positive().optional(),
+        totalMsgs: z.number().int().positive().optional(),
+      })
+      .optional(),
+  }),
+  z.object({ type: z.enum(['rename', 'endSidequest']), text }),
   z.object({ type: z.enum(['rewrite', 'edit']), id, text }),
   z.object({ type: z.literal('replay'), id, call: id }),
   z.object({

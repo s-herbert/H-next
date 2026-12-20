@@ -1,4 +1,4 @@
-import type { Conversation, Message, SearchHit, Sidequest, Summary } from './chat'
+import type { Conversation, Message, SearchHit, Sidequest, SidequestPlan, Summary } from './chat'
 import type { Credential, Settings, CredentialChanges, ToolInfo } from './settings'
 import type { MediaEvent, MediaState, Progress, PlayerReply } from './media'
 import type { PlaybackView, SpeechRequest } from './playback'
@@ -67,7 +67,8 @@ export type Action =
         | 'removeTrack'
       id: string
     }
-  | { type: 'rename' | 'startSidequest' | 'endSidequest'; text: string }
+  | { type: 'rename' | 'endSidequest'; text: string }
+  | { type: 'startSidequest'; text: string; plan?: SidequestPlan }
   | { type: 'rewrite' | 'edit'; id: string; text: string }
   | { type: 'replay'; id: string; call: string }
   | { type: 'save'; settings: Settings; keys?: CredentialChanges }

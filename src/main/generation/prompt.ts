@@ -1,8 +1,18 @@
-import type { Message } from '../../shared/chat'
+import type { Message, Sidequest } from '../../shared/chat'
 import { presetOf, profileOf, type Settings } from '../../shared/settings'
 import type { PromptMessage } from './types'
 
 export type Variables = Record<string, string>
+export function questVariables(quest?: Sidequest): Variables {
+  return quest
+    ? {
+        sidequest: quest.name,
+        'sq.name': quest.name,
+        'sq.phases': String(quest.phases ?? ''),
+        'sq.totalMsgs': String(quest.totalMsgs ?? ''),
+      }
+    : { sidequest: '' }
+}
 export function variables(settings: Settings, extra: Variables = {}, now = new Date()): Variables {
   const p = presetOf(settings)
   return {

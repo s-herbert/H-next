@@ -192,8 +192,18 @@ export class Repository {
     )
   }
   quest(id: string) {
-    const row = this.db.get<Sidequest>('SELECT * FROM sidequests WHERE id=?', id)
-    return row ? { ...row, checkpoint: row.checkpoint ?? undefined } : undefined
+    const row = this.db.get<Sidequest>(
+      'SELECT id,origin,anchor,name,checkpoint,phases,total_msgs AS totalMsgs FROM sidequests WHERE id=?',
+      id,
+    )
+    return row
+      ? {
+          ...row,
+          checkpoint: row.checkpoint ?? undefined,
+          phases: row.phases ?? undefined,
+          totalMsgs: row.totalMsgs ?? undefined,
+        }
+      : undefined
   }
   savePluginData(owner: string, chatId: string, data: unknown, messageId?: string) {
     const encoded = JSON.stringify(data)

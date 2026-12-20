@@ -203,9 +203,21 @@ export function checks({ ready, send, expectMessage, shot, button }) {
           await expectMessage(page, 'Parent reply')
           await click(page, 'Sidequest')
           await page.getByLabel('Sidequest name').fill('Detour')
+          await page.getByText('Optional plan', { exact: true }).click()
+          await page.getByLabel('Phases', { exact: true }).fill('2')
+          await page.getByLabel('Target messages', { exact: true }).fill('6')
           await click(page, 'Start sidequest')
           await page.getByRole('heading', { name: 'Detour' }).waitFor()
-          await send(page, 'Take the long way')
+          await click(page, 'Detour')
+          await click(page, 'Return without summary')
+          await expectMessage(page, 'Parent reply')
+          await click(page, 'Conversations')
+          await page.getByText('Detour', { exact: true }).click()
+          await page.getByRole('heading', { name: 'Detour' }).waitFor()
+          await send(
+            page,
+            'Take the long way through {{sq.name}}. {{sq.phases}} phases, {{sq.totalMsgs}} messages.',
+          )
           await expectMessage(page, 'Child reply')
           await click(page, 'Sidequest')
           await page.getByLabel('Checkpoint summary').fill('A blue bell rang')
@@ -217,6 +229,10 @@ export function checks({ ready, send, expectMessage, shot, button }) {
           assert.equal(requests[0][0].content, 'You are Mina.')
           assert.equal(requests[0].at(-1).content, 'Hello Mina')
           assert.ok(requests[1].some((m) => m.content === 'Parent reply'))
+          assert.equal(
+            requests[1].at(-1).content,
+            'Take the long way through Detour. 2 phases, 6 messages.',
+          )
           assert.ok(requests[2].some((m) => m.content.includes('A blue bell rang')))
           assert.ok(!requests[2].some((m) => m.content === 'Child reply'))
           await click(page, 'History')

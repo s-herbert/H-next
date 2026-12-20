@@ -453,7 +453,7 @@ export function Prompts() {
           <p>Use double braces in prompt blocks or a new message. Unknown names remain visible.</p>
           <code className="tokens">
             {
-              '{{char}} {{user}} {{description}} {{persona}} {{scenario}} {{date}} {{time}} {{lastMessage}} {{sidequest}} {{video.status}} {{audio.status}}'
+              '{{char}} {{user}} {{description}} {{persona}} {{scenario}} {{date}} {{time}} {{lastMessage}} {{sidequest}} {{sq.name}} {{sq.phases}} {{sq.totalMsgs}} {{video.status}} {{audio.status}}'
             }
             {state.plugins.installed.flatMap((p) => p.variables.map((key) => ' {{' + key + '}}'))}
           </code>

@@ -59,7 +59,8 @@ export interface SearchHit {
   preview: string
   speaker: string
 }
-export interface Sidequest {
+export type SidequestPlan = { phases?: number; totalMsgs?: number }
+export interface Sidequest extends SidequestPlan {
   id: string
   origin: string
   anchor: string

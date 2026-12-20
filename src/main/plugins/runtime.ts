@@ -105,7 +105,7 @@ export class Activation {
     )
     if (
       new Set(variables).size !== variables.length ||
-      variables.some((v) => taken.has(v) || /^(audio|video)\./.test(v))
+      variables.some((v) => taken.has(v) || /^(audio|video|sq)\./.test(v))
     )
       throw Error('Variable already registered')
     if (variables.length && !manifest.capabilities.includes('context'))

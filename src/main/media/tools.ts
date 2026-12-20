@@ -58,14 +58,36 @@ export function builtins(media: Media, config: Settings) {
       replayable: false,
       description:
         'Start a separate branch of the story when the user wants a sidequest. Give it a short title.',
-      parameters: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string' },
+          phases: { type: 'integer', minimum: 1, description: 'Optional planned number of phases' },
+          totalMsgs: {
+            type: 'integer',
+            minimum: 1,
+            description: 'Optional estimated message count',
+          },
+        },
+        required: ['name'],
+      },
       async execute(args) {
         if (typeof args.name !== 'string' || !args.name.trim() || args.name.length > 120)
           throw Error('Give the sidequest a short title')
+        const count = (value: unknown) => {
+          if (value == null) return
+          if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1)
+            throw Error('Sidequest counts must be positive whole numbers')
+          return value
+        }
         return {
           success: true,
           text: 'Sidequest ready. Introduce the scene.',
-          sidequest: args.name.trim(),
+          sidequest: {
+            name: args.name.trim(),
+            phases: count(args.phases),
+            totalMsgs: count(args.totalMsgs),
+          },
         }
       },
     })

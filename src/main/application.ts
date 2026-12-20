@@ -15,7 +15,7 @@ import { BridgeSpeech, Voices } from './playback/voices'
 import { Lane } from './playback/lane'
 import { Turns } from './generation/turns'
 import { ToolBox } from './generation/tools'
-import { expand, prompt, variables } from './generation/prompt'
+import { expand, prompt, questVariables, variables } from './generation/prompt'
 import type { Model } from './generation/types'
 import { Models } from './providers/model'
 import type { Action, Event, HistoryRow, Result, Snapshot } from '../shared/bridge'
@@ -216,7 +216,7 @@ export class Application {
       const values = variables(draft, {
         ...(await this.context()),
         lastMessage: this.chat.active?.content ?? '',
-        sidequest: this.chat.sidequest?.name ?? '',
+        ...questVariables(this.chat.sidequest),
       })
       return prompt(draft, this.chat.context(this.chat.current.activeId ?? null), values).map(
         ({ role, content }) => ({ role, content }),
@@ -434,7 +434,7 @@ export class Application {
           return { notice: (await this.turns.replay(input.id, input.call)).text }
         case 'startSidequest':
           this.lane.stop()
-          chat.startSidequest(input.text.slice(0, 120))
+          chat.startSidequest(input.text.slice(0, 120), input.plan)
           break
         case 'endSidequest':
           this.lane.stop()
