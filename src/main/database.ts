@@ -1,7 +1,9 @@
 import { DatabaseSync, type StatementSync, type SQLInputValue } from 'node:sqlite'
 
+import { chatSchema } from './chat/schema'
 const schema = [
   `CREATE TABLE preferences(key TEXT PRIMARY KEY,value TEXT NOT NULL CHECK(json_valid(value))) STRICT;`,
+  chatSchema,
 ]
 
 export class Database {
