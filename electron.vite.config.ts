@@ -13,7 +13,10 @@ export default defineConfig(({ mode }) => {
         outDir: destination + '/main',
         rollupOptions: {
           external: ['node:sqlite'],
-          input: { index: resolve('src/main/index.ts') },
+          input: {
+            index: resolve('src/main/index.ts'),
+            'plugin-host': resolve('src/main/plugins/host.ts'),
+          },
         },
       },
     },

@@ -33,3 +33,11 @@ Speech uses one queue. Each batch settles even if the renderer disappears or nev
 The composition keeps a single stage behind the conversation, cover, captions and navigation. The GL renderer uses a procedural night scene, glyph atlases and transition effects. Four packaged font families keep an offline launch reproducible. Separate audio and video decks support local playlists. A randomly named media URL authorizes range reads of each imported path. Removing a track revokes the mapping. Frame sharing, voice input, speech and network inference require explicit choices.
 
 The renderer receives snapshots and scoped events. The main process validates actions and the requesting frame. A request ID correlates a turn with its final refresh, preventing a late completion event from clearing a subsequent stream. Verification runs the real isolated app with synthetic providers and media. The six initial desktop workflows cover startup and persistence, branching, story editing, interchange, timed speech, and five video play/close cycles with source and playback inspection.
+
+## Phase 4
+
+With one enabled backend, a dedicated utility process costs the same process count as the proposed shared process. This design gives each reload a clean Node module graph and contains backend crashes. It scales process memory with enabled plugins. Measure that tradeoff with several real plugins before revisiting it. Inactive plugins have no running code. The first SDK uses host-rendered settings and controls, so no shared React runtime is required.
+
+The backend imports the reviewed bytes in memory. Renderer modules are served only for active packages through a content-addressed scheme. A per-activation token scopes effects, subscriptions and audio. The message bridge handles deadlines and cancellation in both directions. Recovery releases the old registrations and attempts one restart, with no automatic replay. Normal shutdown waits for bounded cleanup. See [Plugins](plugins.md) for the SDK, full trust model and data retention.
+
+The package test creates a separate hidden application under artifacts with the same ASAR layout and extra resources. Its fixtures, offline model and diagnostics are compiled out of the production target. The production target remains unsigned until a distribution identity is configured.

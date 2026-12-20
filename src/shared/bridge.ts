@@ -3,6 +3,8 @@ import type { Credential, Settings, CredentialChanges } from './settings'
 import type { MediaEvent, MediaState, Progress, PlayerReply } from './media'
 import type { PlaybackView, SpeechRequest } from './playback'
 
+import type { PluginAction, PluginsView } from './plugins'
+import type { Wire } from './rpc'
 export type GenerationEvent =
   | { kind: 'started'; messageId: string }
   | { kind: 'delta'; messageId: string; text: string }
@@ -29,6 +31,7 @@ export interface Snapshot {
   busy: boolean
   playback: PlaybackView
   tools: string[]
+  plugins: PluginsView
 }
 export interface HistoryRow extends Message {
   selected: boolean
@@ -83,6 +86,10 @@ export type Event =
   | { kind: 'notice'; text: string }
 export interface Bridge {
   read(): Promise<Snapshot>
+  pluginsReady(): Promise<void>
+  plugin(action: PluginAction): Promise<void>
+  onPlugin(callback: (message: Wire) => void): () => void
+  pluginReply(message: Wire): void
   act(action: Action): Promise<Result>
   search(query: string): Promise<SearchHit[]>
   list(offset: number): Promise<Summary[]>

@@ -1,0 +1,84 @@
+{
+  "id": "binaurals",
+  "name": "Binaurals",
+  "version": "1.0.0",
+  "apiVersion": "^1.0.0",
+  "description": "Layer two soft sine tones under a scene. Use stereo headphones at a comfortable volume. Manual controls use the defaults below. Models can request different tones.",
+  "backend": "backend.mjs",
+  "renderer": "renderer.mjs",
+  "capabilities": ["audio", "tools", "context", "storage", "controls"],
+  "settings": [
+    {
+      "key": "preset",
+      "label": "Tone pair",
+      "type": "select",
+      "default": "theta",
+      "options": [
+        {
+          "id": "delta",
+          "label": "Delta · 2 Hz"
+        },
+        {
+          "id": "deep_theta",
+          "label": "Deep theta · 5 Hz"
+        },
+        {
+          "id": "theta",
+          "label": "Theta · 7 Hz"
+        },
+        {
+          "id": "alpha",
+          "label": "Alpha · 10 Hz"
+        },
+        {
+          "id": "focus",
+          "label": "Focus · 14 Hz"
+        },
+        {
+          "id": "custom",
+          "label": "Custom"
+        }
+      ]
+    },
+    {
+      "key": "baseFreq",
+      "label": "Left channel",
+      "type": "range",
+      "min": 80,
+      "max": 250,
+      "step": 1,
+      "unit": "Hz",
+      "default": 130
+    },
+    {
+      "key": "beatFreq",
+      "label": "Custom difference",
+      "type": "range",
+      "min": 0.5,
+      "max": 40,
+      "step": 0.5,
+      "unit": "Hz",
+      "default": 8
+    },
+    {
+      "key": "volume",
+      "label": "Level",
+      "type": "select",
+      "default": "low",
+      "options": [
+        {
+          "id": "low",
+          "label": "Low"
+        },
+        {
+          "id": "med",
+          "label": "Medium"
+        },
+        {
+          "id": "full",
+          "label": "Full"
+        }
+      ]
+    }
+  ]
+}

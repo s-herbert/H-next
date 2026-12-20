@@ -1,3 +1,4 @@
+import { verificationApp } from './packaged.mjs'
 import { _electron as electron } from 'playwright'
 import {
   realpathSync,
@@ -16,6 +17,7 @@ import assert from 'node:assert/strict'
 export async function session(scenario, workflow) {
   const seed = process.env.HN_SEED ?? scenario + '-01'
   assert.match(seed, /^[a-zA-Z0-9_-]{1,64}$/)
+  const packaged = process.env.HN_PACKAGED === '1'
   const main = resolve('.verification/main/index.js')
   assert(
     readFileSync(main, 'utf8').includes('Missing isolated H-next profile'),
@@ -26,7 +28,8 @@ export async function session(scenario, workflow) {
   const dir = mkdtempSync(join(root, seed + '-'))
   const profile = realpathSync(mkdtempSync(join(tmpdir(), 'hn-check-')))
   writeFileSync(join(profile, 'seed'), seed)
-  const rerun = 'HN_SEED=' + seed + ' pnpm test:e2e ' + scenario
+  const rerun =
+    'HN_SEED=' + seed + ' pnpm ' + (packaged ? 'test:packaged' : 'test:e2e') + ' ' + scenario
   console.log('Evidence', dir)
   const env = Object.fromEntries(
     [
@@ -56,7 +59,8 @@ export async function session(scenario, workflow) {
       failed = false
     try {
       app = await electron.launch({
-        args: [main, '--user-data-dir=' + profile],
+        executablePath: packaged ? verificationApp() : undefined,
+        args: [...(packaged ? [] : [main]), '--user-data-dir=' + profile],
         timeout: 30000,
         env: {
           ...env,
@@ -69,15 +73,16 @@ export async function session(scenario, workflow) {
         },
       })
       app.on('console', (msg) => logs.push('main ' + msg.text()))
+      page = await app.firstWindow({ timeout: 12000 })
       const paths = await app.evaluate(({ app }) => [
         app.getName(),
         app.getPath('userData'),
         app.getPath('sessionData'),
+        app.isPackaged,
       ])
-      assert.deepEqual(paths, ['H-next', profile, profile])
+      assert.deepEqual(paths, ['H-next', profile, profile, packaged])
       await app.context().tracing.start({ screenshots: true, snapshots: true, sources: true })
       tracing = true
-      page = await app.firstWindow({ timeout: 12000 })
       page.setDefaultTimeout(9000)
       page.on('console', (msg) => logs.push('renderer ' + msg.text()))
       page.on('pageerror', (error) => errors.push(String(error)))

@@ -1,0 +1,20 @@
+appId: org.hnext.presence.verification
+productName: H-next Verification
+asar: true
+directories:
+  output: artifacts/packaged
+extraMetadata:
+  main: out/main/index.js
+files:
+  - from: .verification
+    to: out
+    filter:
+      - '**/*'
+  - package.json
+extraResources:
+  - from: artifacts/plugins
+    to: plugins
+    filter:
+      - '*.zip'
+mac:
+  identity: null

@@ -1,5 +1,5 @@
 import { useApp } from './Session'
-import { Sheet } from './components'
+import { PluginPanel } from './PluginPanel'
 import { Preferences } from './Preferences'
 import { Prompts } from './Prompts'
 import { Chats, Find, Timeline, Actions, Quest, Queue } from './Library'
@@ -30,11 +30,7 @@ export function Panels() {
     case 'prompts':
       return <Prompts />
     case 'plugins':
-      return (
-        <Sheet title="Plugins">
-          <p>No plugins installed.</p>
-        </Sheet>
-      )
+      return <PluginPanel />
     default:
       return null
   }

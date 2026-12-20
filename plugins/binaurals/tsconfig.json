@@ -1,0 +1,10 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "types": [],
+    "rootDir": "src",
+    "verbatimModuleSyntax": true,
+    "skipLibCheck": false
+  },
+  "include": ["src"]
+}

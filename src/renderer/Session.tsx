@@ -224,6 +224,12 @@ function useController(initial: Snapshot) {
   if (__VERIFY__)
     window.__hn = {
       ...window.__hn,
+      plugins: state.plugins.installed.map(({ manifest, state, error, watch }) => ({
+        id: manifest.id,
+        state,
+        error,
+        watch,
+      })),
       active: state.active?.id,
       content: state.active?.content,
       live,

@@ -6,6 +6,10 @@ import { identity, verifyProfile } from './profile'
 import { Application } from './application'
 protocol.registerSchemesAsPrivileged([
   {
+    scheme: 'hn-module',
+    privileges: { standard: true, secure: true, corsEnabled: true, supportFetchAPI: true },
+  },
+  {
     scheme: 'hn-media',
     privileges: {
       standard: true,
@@ -111,6 +115,10 @@ else {
       win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
       win.webContents.on('will-navigate', (event) => event.preventDefault())
       core = new Application(win, profile)
+      protocol.handle(
+        'hn-module',
+        (request) => core?.plugins.route(request) ?? new Response(null, { status: 410 }),
+      )
       protocol.handle(
         'hn-media',
         (request) => core?.media.route(request) ?? new Response(null, { status: 410 }),

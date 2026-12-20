@@ -1,4 +1,4 @@
-import { dialog, ipcMain, safeStorage, type BrowserWindow } from 'electron'
+import { app, dialog, ipcMain, safeStorage, type BrowserWindow } from 'electron'
 import { readFile, writeFile, stat } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { z } from 'zod'
@@ -25,7 +25,13 @@ import { Scripted } from './verification/scripted'
 import { sound, fixturePath, type Fixture } from './verification/fixture'
 import { identity } from './profile'
 
+import { Plugins } from './plugins/manager'
+import { pluginAction } from './plugins/manifest'
+import { Packages } from './plugins/bundles'
+import { launchHost } from './plugins/process'
+
 export class Application {
+  readonly plugins: Plugins
   readonly db: Database
   readonly chat: Conversations
   readonly settings: Preferences
@@ -98,6 +104,25 @@ export class Application {
               : fetch,
           )
     this.registerTools()
+    this.plugins = new Plugins(
+      new Packages(
+        profile,
+        !app.isPackaged
+          ? join(import.meta.dirname, '../../artifacts/plugins')
+          : join(process.resourcesPath, 'plugins'),
+      ),
+      {
+        chat: this.chat,
+        tools: this.tools,
+        launch: launchHost,
+        updated: () => this.emit({ kind: 'refresh' }),
+        notice: (text) => this.emit({ kind: 'notice', text }),
+      },
+      (wire) => {
+        if (win.isDestroyed() || win.webContents.isDestroyed()) throw Error('Renderer closed')
+        win.webContents.send('hn:module', wire)
+      },
+    )
     this.turns = new Turns({
       chat: this.chat,
       settings: () => this.settings.value,
@@ -114,7 +139,7 @@ export class Application {
     this.coreTools = builtins(this.media, this.settings.value).map((t) => this.tools.register(t))
   }
   private async context() {
-    return this.media.context()
+    return { ...(await this.plugins.variables()), ...this.media.context() }
   }
   get busy() {
     return this.locked || this.turns.busy || !!this.operation
@@ -136,6 +161,36 @@ export class Application {
         return fn(arg)
       })
     }
+
+    handle('plugins-ready', () => this.plugins.ready())
+    handle('plugin', async (raw) => {
+      const input = pluginAction.parse(raw)
+      if (input.type !== 'pick') return this.plugins.act(input)
+      const path = __VERIFY__
+        ? fixturePath(this.profile, this.fixture.plugin ?? 'plugin.zip')
+        : (
+            await dialog.showOpenDialog(
+              this.win,
+              input.format === 'zip'
+                ? {
+                    title: 'Choose plugin ZIP',
+                    properties: ['openFile'],
+                    filters: [{ name: 'Plugin', extensions: ['zip'] }],
+                  }
+                : { title: 'Choose a built plugin folder', properties: ['openDirectory'] },
+            )
+          ).filePaths[0]
+      if (path) await this.plugins.preview(path)
+    })
+    ipcMain.on('hn:module-reply', (event, arg) => {
+      // Accept final disposal acknowledgements while new actions are blocked.
+      if (
+        !this.win.isDestroyed() &&
+        event.sender === this.win.webContents &&
+        event.senderFrame === event.sender.mainFrame
+      )
+        this.plugins.receive(arg)
+    })
     handle('read', () => this.read())
     handle('list', (value) => this.chat.list(50, offset.parse(value)))
     handle('history', (value) => this.history(offset.parse(value)))
@@ -188,6 +243,7 @@ export class Application {
       handle('diagnostics', () => ({
         requests: this.model instanceof Scripted ? this.model.requests : [],
         status: this.read(),
+        plugins: this.plugins.diagnostics(),
         media: this.media.state(),
       }))
   }
@@ -217,6 +273,7 @@ export class Application {
       busy: this.busy,
       playback: this.lane.state,
       tools: this.tools.entries().map((t) => t.name),
+      plugins: this.plugins.view(),
     }
   }
   private history(start: number): HistoryRow[] {
@@ -466,10 +523,12 @@ export class Application {
     this.operation?.abort()
     this.lane.stop()
     await this.turns.cancel()
+    await this.plugins.close()
     this.media.close()
     this.cache.close()
     for (const name of this.routes) ipcMain.removeHandler(name)
-    for (const name of ['hn:ack', 'hn:progress', 'hn:reply']) ipcMain.removeAllListeners(name)
+    for (const name of ['hn:ack', 'hn:progress', 'hn:reply', 'hn:module-reply'])
+      ipcMain.removeAllListeners(name)
     this.db.close()
   }
 }

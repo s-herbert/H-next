@@ -1,6 +1,11 @@
 appId: org.hnext.presence
 productName: H-next
 asar: true
+extraResources:
+  - from: artifacts/plugins
+    to: plugins
+    filter:
+      - "*.zip"
 files:
   - out/**/*
   - package.json

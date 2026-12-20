@@ -7,9 +7,10 @@ import '@fontsource-variable/shantell-sans'
 import './style.css'
 import { App } from './App'
 import { Session } from './Session'
+import { connectPlugins } from './plugins'
 const root = createRoot(document.getElementById('root')!)
-void window.presence
-  .read()
+void connectPlugins()
+  .then(() => window.presence.read())
   .then((initial) =>
     root.render(
       <Session initial={initial}>

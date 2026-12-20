@@ -1,3 +1,4 @@
+import { pluginChecks } from './plugin-workflows.mjs'
 import { checks } from './core-workflows.mjs'
 import { session } from './session.mjs'
 import assert from 'node:assert/strict'
@@ -47,6 +48,7 @@ const shot = async (page, path) => {
   await page.screenshot({ path, scale: 'css' })
 }
 const workflows = {
+  ...pluginChecks({ ready, send, expectMessage, shot, button }),
   ...checks({ ready, send, expectMessage, shot, button }),
   async startup({ launch }) {
     for (const visit of [1, 2]) {

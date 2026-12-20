@@ -4,7 +4,6 @@ import {
   ArrowUp,
   AudioLines,
   BookOpenText,
-  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -35,6 +34,7 @@ import { cueText } from './audio/cues'
 import { useApp } from './Session'
 import { Icon, Emblem, Confirm } from './components'
 import { Composer } from './Composer'
+import { Replays, ActiveEffect } from './PluginPanel'
 import { Panels } from './Panels'
 import { NowPlaying } from './Player'
 
@@ -105,10 +105,11 @@ function Navigation() {
           active={pane === 'display'}
           onClick={() => toggle('display')}
         />
+        <ActiveEffect />
         <Icon
           icon={Puzzle}
           label="Plugins"
-          active={pane === 'plugins'}
+          active={pane === 'plugins' || state.plugins.installed.some((p) => p.status?.active)}
           onClick={() => toggle('plugins')}
         />
         <Icon
@@ -369,25 +370,7 @@ function Stage() {
                     />
                   </div>
                 )}
-                {m.toolCalls?.length && (
-                  <div className="replays">
-                    {m.toolCalls.map((call) => {
-                      const result = state.outcomes.find((o) => o.toolCallId === call.id)
-                      return (
-                        <button
-                          key={call.id}
-                          disabled={!call.replayable || !state.tools.includes(call.name)}
-                          title={result?.content}
-                          aria-label={'Replay ' + call.name}
-                          onClick={() => void act({ type: 'replay', id: m.id, call: call.id })}
-                        >
-                          {call.replayable ? <Play size={12} /> : <Check size={12} />}{' '}
-                          {call.name.replaceAll('_', ' ')}
-                        </button>
-                      )
-                    })}
-                  </div>
-                )}
+                <Replays message={m} />
                 <div className="turn-controls">
                   {count > 1 && (
                     <span className="alt-count" aria-label="Alternative">

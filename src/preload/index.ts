@@ -1,6 +1,17 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { Bridge, Event } from '../shared/bridge'
+import type { Wire } from '../shared/rpc'
 const bridge: Bridge = {
+  pluginsReady: () => ipcRenderer.invoke('hn:plugins-ready'),
+  plugin: (action) => ipcRenderer.invoke('hn:plugin', action),
+  onPlugin(callback) {
+    const handler = (_: Electron.IpcRendererEvent, wire: Wire) => callback(wire)
+    ipcRenderer.on('hn:module', handler)
+    return () => {
+      ipcRenderer.off('hn:module', handler)
+    }
+  },
+  pluginReply: (message) => ipcRenderer.send('hn:module-reply', message),
   read: () => ipcRenderer.invoke('hn:read'),
   act: (action) => ipcRenderer.invoke('hn:act', action),
   list: (offset) => ipcRenderer.invoke('hn:list', offset),
