@@ -94,6 +94,8 @@ export class Conversations extends Repository {
     } else this.open(this.current.id)
   }
   select(id: string) {
+    const target = this.tree.get(id)
+    if (target.type && target.parentMessageId) id = target.parentMessageId
     if (!isTurn(this.tree.get(id))) throw Error('Select a message in the conversation')
     if (this.current.activeId !== id) this.update({ activeId: id })
   }
@@ -177,7 +179,7 @@ export class Conversations extends Repository {
     if (newCalls.length) message.toolCalls = [...(message.toolCalls ?? []), ...newCalls]
     return message
   }
-  result(id: string, call: Call, content: string, status: Message['status']) {
+  result(id: string, call: Call, content: string, status: Message['status'], image?: MediaRef) {
     const parent = this.tree.get(id)
     if (!parent.toolCalls?.some((c) => c.id === call.id && c.name === call.name))
       throw Error('No matching tool request')
@@ -185,6 +187,7 @@ export class Conversations extends Repository {
       {
         role: 'tool',
         speaker: call.name,
+        image,
         toolName: call.name,
         toolCallId: call.id,
         content,

@@ -1,11 +1,22 @@
 import { createRoot } from 'react-dom/client'
+import '@fontsource-variable/dynapuff'
 import '@fontsource-variable/manrope'
 import '@fontsource-variable/newsreader'
+import '@fontsource-variable/newsreader/wght-italic.css'
 import '@fontsource-variable/shantell-sans'
-void window.presence.read().then(({ name, visits }) =>
-  createRoot(document.getElementById('root')!).render(
-    <main data-visits={visits}>
-      <h1>{name}</h1>
-    </main>,
-  ),
-)
+import './style.css'
+import { App } from './App'
+import { Session } from './Session'
+const root = createRoot(document.getElementById('root')!)
+void window.presence
+  .read()
+  .then((initial) =>
+    root.render(
+      <Session initial={initial}>
+        <App />
+      </Session>,
+    ),
+  )
+  .catch((error) =>
+    root.render(<div className="failure">H-next could not open this profile. {String(error)}</div>),
+  )

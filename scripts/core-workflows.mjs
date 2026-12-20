@@ -1,0 +1,314 @@
+import { readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import assert from 'node:assert/strict'
+
+function wave() {
+  const rate = 24000,
+    count = rate * 14
+  const bytes = Buffer.alloc(44 + count * 2)
+  bytes.write('RIFF')
+  bytes.writeUInt32LE(bytes.length - 8, 4)
+  bytes.write('WAVEfmt ', 8)
+  bytes.writeUInt32LE(16, 16)
+  bytes.writeUInt16LE(1, 20)
+  bytes.writeUInt16LE(1, 22)
+  bytes.writeUInt32LE(rate, 24)
+  bytes.writeUInt32LE(rate * 2, 28)
+  bytes.writeUInt16LE(2, 32)
+  bytes.writeUInt16LE(16, 34)
+  bytes.write('data', 36)
+  bytes.writeUInt32LE(count * 2, 40)
+  for (let i = 0; i < count; i++)
+    bytes.writeInt16LE(
+      Math.round(1300 * Math.sin(i * (0.04 + 0.002 * Math.sin(i / 12000)))),
+      44 + i * 2,
+    )
+  return bytes
+}
+export function checks({ ready, send, expectMessage, shot, button }) {
+  const click = (page, name) => button(page, name).click()
+  const close = (page) => click(page, 'Close panel')
+  const panel = (page, name) => page.getByRole('dialog', { name, exact: true })
+  return {
+    async story({ launch }) {
+      await launch(
+        'story',
+        {
+          replies: [
+            { chunks: ['Parent reply'] },
+            { chunks: ['Child reply'] },
+            { chunks: ['Back home'] },
+          ],
+        },
+        async (page, app, path) => {
+          await ready(page)
+          await click(page, 'Prompts')
+          await page.getByLabel('Preset title').fill('The violet room')
+          await page.getByLabel('Character', { exact: true }).fill('Mina')
+          await click(page, 'Blocks')
+          await page.getByLabel('Character instructions').fill('You are {{char}}.')
+          await shot(page, path('prompts.png'))
+          await page.getByLabel('Enabled', { exact: true }).first().uncheck({ force: true })
+          await page.getByLabel('Enabled', { exact: true }).first().check({ force: true })
+          await click(page, 'Preview')
+          await page.getByText('You are Mina.', { exact: true }).waitFor()
+          await click(page, 'Back to prompts')
+          await click(page, 'Save prompts')
+          await page.getByRole('heading', { name: 'The violet room' }).waitFor()
+          await send(page, 'Hello {{char}}')
+          await expectMessage(page, 'Parent reply')
+          await click(page, 'Sidequest')
+          await page.getByLabel('Sidequest name').fill('Detour')
+          await click(page, 'Start sidequest')
+          await page.getByRole('heading', { name: 'Detour' }).waitFor()
+          await send(page, 'Take the long way')
+          await expectMessage(page, 'Child reply')
+          await click(page, 'Sidequest')
+          await page.getByLabel('Checkpoint summary').fill('A blue bell rang')
+          await click(page, 'Save and return')
+          await expectMessage(page, 'Parent reply')
+          await send(page, 'Return')
+          await expectMessage(page, 'Back home')
+          const { requests } = await page.evaluate(() => window.presence.diagnostics())
+          assert.equal(requests[0][0].content, 'You are Mina.')
+          assert.equal(requests[0].at(-1).content, 'Hello Mina')
+          assert.ok(requests[1].some((m) => m.content === 'Parent reply'))
+          assert.ok(requests[2].some((m) => m.content.includes('A blue bell rang')))
+          assert.ok(!requests[2].some((m) => m.content === 'Child reply'))
+          await click(page, 'History')
+          await shot(page, path('history.png'))
+          await close(page)
+          await click(page, 'Message actions')
+          await click(page, 'Edit message')
+          await page.getByRole('textbox', { name: 'Edit message' }).fill('New ending')
+          await click(page, 'Save edit')
+          await expectMessage(page, 'New ending')
+        },
+      )
+      await launch('reopen', {}, async (page) => {
+        await ready(page)
+        await expectMessage(page, 'New ending')
+        await click(page, 'Conversations')
+        await click(page, 'Search')
+        await page.getByRole('searchbox').fill('Child reply')
+        await page.getByText('Child reply', { exact: true }).click()
+        await expectMessage(page, 'Child reply')
+      })
+    },
+    async interchange({ launch, profile }) {
+      const source = 'Arrival.jsonl',
+        destination = 'Transfer.jsonl'
+      const messages = [
+        { user_name: 'Rae', character_name: 'Mara', chat_metadata: {} },
+        { name: 'Rae', is_user: true, mes: ' Hello\nthere  ', send_date: 20 },
+        {
+          name: 'Mara',
+          is_user: false,
+          mes: 'Second reply',
+          send_date: 27,
+          swipe_id: 1,
+          swipes: ['First reply', 'Second reply'],
+        },
+      ]
+      writeFileSync(join(profile, source), messages.map((row) => JSON.stringify(row)).join('\n'))
+      await launch('transfer', { source, destination }, async (page) => {
+        await ready(page)
+        await click(page, 'Conversations')
+        await click(page, 'Import JSONL')
+        await expectMessage(page, 'Second reply')
+        await click(page, 'Previous alternative')
+        await expectMessage(page, 'First reply')
+        await click(page, 'Conversations')
+        await click(page, 'Export JSONL')
+        await page.getByText(/Exported 2 messages/).waitFor()
+        const out = readFileSync(join(profile, destination), 'utf8')
+          .trim()
+          .split('\n')
+          .map((s) => JSON.parse(s))
+        assert.equal(out[1].mes, messages[1].mes)
+        assert.equal(out[1].send_date, 20)
+        assert.equal(out[2].mes, 'First reply')
+        assert.equal(out[2].swipe_id, 0)
+        assert.deepEqual(out[2].swipes, messages[2].swipes)
+      })
+    },
+    async speech({ launch }) {
+      const text = 'A distant chime moves through the trees'
+      await launch(
+        'speak',
+        { audioMs: 2300, replies: [{ chunks: ['A distant chime ', 'moves through the trees'] }] },
+        async (page, app, path) => {
+          await ready(page)
+          await click(page, 'Settings')
+          await click(page, 'Voice')
+          await page.getByLabel('Read replies aloud').check({ force: true })
+          await shot(page, path('voice.png'))
+          await click(page, 'Save settings')
+          await panel(page, 'Settings').waitFor({ state: 'hidden' })
+          await send(page, 'Listen')
+          await page.waitForFunction(
+            () => window.__hn.cue?.index >= 1 && window.__hn.scene.highlight >= 1,
+          )
+          await shot(page, path('speech.png'))
+          await page.waitForFunction(
+            () => window.__hn.playback.phase === 'idle' && !window.__hn.cue,
+          )
+          await expectMessage(page, text)
+          await click(page, 'Speak message')
+          await page.waitForFunction(() => !!window.__hn.cue)
+          await click(page, 'Stop playback')
+          await page.waitForFunction(
+            () => window.__hn.playback.phase === 'idle' && !window.__hn.cue,
+          )
+        },
+      )
+    },
+    async media({ launch, profile }) {
+      const files = ['Distant shores.wav', 'Midnight.wav']
+      for (const file of files) writeFileSync(join(profile, file), wave())
+      await launch('media', { media: files }, async (page, app, path) => {
+        await ready(page)
+        await click(page, 'Media player')
+        await click(page, 'Add files')
+        await button(page, 'Pause').waitFor()
+        await page.waitForFunction(
+          async () => (await window.presence.media()).audio.progress.time > 0.25,
+        )
+        await shot(page, path('playlist.png'))
+        await click(page, 'Next')
+        await page.getByRole('heading', { name: 'Midnight.wav' }).waitFor()
+        await click(page, 'Pause')
+        await button(page, 'Play').waitFor()
+        await click(page, 'Repeat off')
+        await page.getByLabel('Playback speed').selectOption('1.25')
+        await close(page)
+        await click(page, 'Media player')
+        await click(page, 'Close audio')
+        await close(page)
+        const clip = join(profile, 'Aurora.webm')
+        await makeClip(page, clip)
+        const client = await page.context().newCDPSession(page)
+        const samples = []
+        for (let i = 0; i < 5; i++) {
+          const before = await page.evaluate(() => window.__hn.scene.videoFrames)
+          await dropClip(page, clip)
+          await page.waitForFunction(
+            (n) => window.__hn.scene.video && window.__hn.scene.videoFrames > n + 2,
+            before,
+          )
+          await click(page, 'Media player')
+          await button(page, 'Close video').waitFor()
+          if (!i) {
+            await page.getByLabel('Video effect').selectOption('chroma')
+            await shot(page, path('video.png'))
+          }
+          await click(page, 'Close video')
+          await page.waitForFunction(() => !window.__hn.scene.video)
+          await close(page)
+          const media = await readMedia(client)
+          assert.ok(media.videos.every((v) => !v.playing && !v.hasSource && v.readyState === 0))
+          samples.push(media)
+        }
+        writeFileSync(path('samples.json'), JSON.stringify(samples, null, 2))
+        await client.detach()
+      })
+      await launch('playlist', {}, async (page) => {
+        await ready(page)
+        const { audio, video } = await page.evaluate(() => window.presence.media())
+        assert.deepEqual(
+          audio.tracks.map((t) => t.name),
+          files,
+        )
+        assert.equal(audio.progress.settings.rate, 1.25)
+        assert.equal(audio.progress.settings.loop, 'all')
+        assert.equal(video.tracks.length, 1)
+        assert.equal(video.progress.playing, false)
+      })
+    },
+  }
+}
+// A locally encoded moving pattern gives Chromium actual frames to decode,
+// without an external binary, checked-in media or camera permissions.
+async function makeClip(page, path) {
+  const bytes = await page.evaluate(async () => {
+    const canvas = document.createElement('canvas')
+    canvas.width = 160
+    canvas.height = 96
+    const ctx = canvas.getContext('2d')
+    const stream = canvas.captureStream(30)
+    const recorder = new MediaRecorder(stream, { mimeType: 'video/webm;codecs=vp8' })
+    const data = []
+    recorder.ondataavailable = (e) => data.push(e.data)
+    const stopped = new Promise((resolve, reject) => {
+      recorder.onstop = resolve
+      recorder.onerror = reject
+    })
+    try {
+      recorder.start()
+      for (let frame = 0; frame < 90; frame++) {
+        await new Promise(requestAnimationFrame)
+        ctx.fillStyle = frame % 2 ? '#2567bd' : '#07795b'
+        ctx.fillRect(0, 0, 160, 96)
+        ctx.fillStyle = 'white'
+        ctx.fillRect(frame, 18, 48, 60)
+      }
+      recorder.stop()
+      await stopped
+      return Array.from(new Uint8Array(await new Blob(data).arrayBuffer()))
+    } finally {
+      for (const track of stream.getTracks()) track.stop()
+    }
+  })
+  assert.ok(bytes.length > 0)
+  writeFileSync(path, Buffer.from(bytes))
+}
+
+async function dropClip(page, path) {
+  // Give the drop a real disk-backed File so Electron resolves the native path.
+  const input = await page.evaluateHandle(() => document.createElement('input'))
+  try {
+    await input.evaluate((element) => (element.type = 'file'))
+    await input.setInputFiles(path)
+    await page
+      .locator('canvas')
+      .first()
+      .evaluate((canvas, fileInput) => {
+        const dataTransfer = new DataTransfer()
+        dataTransfer.items.add(fileInput.files[0])
+        canvas.dispatchEvent(
+          new DragEvent('drop', { dataTransfer, bubbles: true, cancelable: true }),
+        )
+      }, input)
+  } finally {
+    await input.dispose()
+  }
+}
+
+// The player uses a detached video element. A DOM node count alone would
+// miss a decoder still playing or holding a source after the player closes.
+async function readMedia(client) {
+  const objectGroup = 'video-sample'
+  try {
+    const { result } = await client.send('Runtime.evaluate', {
+      expression: 'HTMLVideoElement.prototype',
+      objectGroup,
+    })
+    const { objects } = await client.send('Runtime.queryObjects', {
+      prototypeObjectId: result.objectId,
+      objectGroup,
+    })
+    const reading = await client.send('Runtime.callFunctionOn', {
+      objectId: objects.objectId,
+      returnByValue: true,
+      functionDeclaration: `function () { return this.map(v => ({
+        playing: !v.paused, hasSource: !!(v.src || v.srcObject),
+        currentSrc:v.currentSrc, networkState:v.networkState, readyState:v.readyState, connected:v.isConnected,
+      })) }`,
+    })
+    assert.ok(Array.isArray(reading.result.value))
+    const dom = await client.send('Memory.getDOMCounters')
+    return { videos: reading.result.value, dom }
+  } finally {
+    await client.send('Runtime.releaseObjectGroup', { objectGroup })
+  }
+}

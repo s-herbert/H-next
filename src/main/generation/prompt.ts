@@ -82,6 +82,7 @@ export function historyMessages(history: Message[], limit: number) {
 export function prompt(settings: Settings, history: Message[], values: Variables) {
   const blocks = presetOf(settings).blocks
   const messages = historyMessages(history, profileOf(settings).contextMessages)
+  if (!settings.shareFrames) for (const m of messages) if (m.toolResult) delete m.image
   const recent = messages
     .slice(-10)
     .map((m) => m.content)

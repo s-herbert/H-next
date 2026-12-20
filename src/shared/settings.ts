@@ -71,7 +71,7 @@ export const settingsSchema = z
     rejectionPrefixes: z.array(z.string().trim().min(1).max(500)).max(200),
     speech: speechSchema,
     display: z.object({
-      font: z.enum(['ink', 'serif', 'sans']),
+      font: z.enum(['ink', 'serif', 'sans', 'candy']),
       size: z.number().int().min(20).max(70),
       captions: z.enum(['words', 'lines', 'page']),
       motion: z.boolean(),

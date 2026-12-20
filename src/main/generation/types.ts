@@ -43,10 +43,4 @@ export type Tool = Description & {
     context: { signal: AbortSignal; replay: boolean; messageId: string; conversationId: string },
   ) => Promise<Outcome>
 }
-export type GenerationEvent =
-  | { kind: 'started'; messageId: string }
-  | { kind: 'delta'; messageId: string; text: string }
-  | { kind: 'thinking'; messageId: string; text: string }
-  | { kind: 'phase'; messageId: string; phase: 'generating' | 'listening' | 'tools' }
-  | { kind: 'error'; text: string }
-  | { kind: 'settled'; messageId: string }
+export type { GenerationEvent } from '../../shared/bridge'

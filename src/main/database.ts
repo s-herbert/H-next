@@ -4,6 +4,7 @@ import { chatSchema } from './chat/schema'
 const schema = [
   `CREATE TABLE preferences(key TEXT PRIMARY KEY,value TEXT NOT NULL CHECK(json_valid(value))) STRICT;`,
   chatSchema,
+  `CREATE TABLE images(id TEXT PRIMARY KEY,mime TEXT NOT NULL,bytes BLOB NOT NULL) STRICT;`,
 ]
 
 export class Database {

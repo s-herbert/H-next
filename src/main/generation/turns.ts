@@ -175,6 +175,7 @@ export class Turns {
             calls[i],
             outcome.text,
             outcome.skipped ? 'skipped' : outcome.success ? 'complete' : 'failed',
+            outcome.image,
           )
           results.push(result)
           if (outcome.sidequest && outcome.success) requested = outcome.sidequest
@@ -182,7 +183,9 @@ export class Turns {
         signal.throwIfAborted()
         const failed = outcomes.some((r) => !r.success && !r.skipped)
         const continueTurn =
-          failed || (!content.slice(start).trim() && !outcomes.some((r) => r.skipped))
+          failed ||
+          outcomes.some((r) => r.image) ||
+          (!content.slice(start).trim() && !outcomes.some((r) => r.skipped))
         if (!continueTurn) break
         if (round + 1 === maxRounds) throw Error('Tool continuation limit reached')
       }

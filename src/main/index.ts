@@ -1,9 +1,21 @@
-import { app, BrowserWindow, ipcMain, session } from 'electron'
+import { app, BrowserWindow, protocol, session } from 'electron'
 import { join } from 'node:path'
 import { mkdirSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { identity, verifyProfile } from './profile'
-import { Database } from './database'
+import { Application } from './application'
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'hn-media',
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+      stream: true,
+    },
+  },
+])
 
 app.setName(identity.name)
 app.setAppUserModelId(identity.id)
@@ -21,7 +33,8 @@ if (__VERIFY__) {
 if (!app.requestSingleInstanceLock()) app.quit()
 else {
   let win: BrowserWindow | undefined
-  let db: Database | undefined
+  let core: Application | undefined
+  let quitting = false
   const focus = () => {
     if (!__VERIFY__ && win) {
       if (win.isMinimized()) win.restore()
@@ -32,23 +45,44 @@ else {
   app.on('second-instance', focus)
   app.on('activate', focus)
   app.on('window-all-closed', () => app.quit())
-  app.on('will-quit', () => {
-    db?.close()
+  app.on('before-quit', (event) => {
+    if (!core) return
+    event.preventDefault()
+    if (quitting) return
+    quitting = true
+    void core
+      .close()
+      .catch((error) => console.error('Shutdown failed', error))
+      .finally(() => {
+        core = undefined
+        app.quit()
+      })
+  })
+  app.on('open-url', (event, url) => {
+    event.preventDefault()
+    if (!__VERIFY__ && url.startsWith(identity.scheme + '://')) focus()
   })
   void app
     .whenReady()
     .then(async () => {
       const sessionData = session.defaultSession
-      sessionData.setPermissionRequestHandler((_wc, _permission, cb) => cb(false))
-      sessionData.setPermissionCheckHandler(() => false)
+      sessionData.setPermissionRequestHandler((wc, permission, cb, details) => {
+        const audio =
+          permission === 'media' &&
+          'mediaTypes' in details &&
+          details.mediaTypes?.length === 1 &&
+          details.mediaTypes[0] === 'audio'
+        cb(!!audio && wc === win?.webContents && !!core?.micAllowed())
+      })
+      sessionData.setPermissionCheckHandler(
+        (wc, permission) =>
+          permission === 'media' && wc === win?.webContents && !!core?.micAllowed(),
+      )
       if (__VERIFY__)
         sessionData.webRequest.onBeforeRequest(
           { urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] },
           (_details, cb) => cb({ cancel: true }),
         )
-      db = new Database(join(profile, 'presence.sqlite'))
-      const visits = db.read('visits', 0) + 1
-      db.write('visits', visits)
       const page =
         (!__VERIFY__ && !app.isPackaged && process.env.ELECTRON_RENDERER_URL) ||
         pathToFileURL(join(import.meta.dirname, '../renderer/index.html')).href
@@ -76,11 +110,11 @@ else {
       })
       win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
       win.webContents.on('will-navigate', (event) => event.preventDefault())
-      ipcMain.handle('hn:read', (event) => {
-        if (event.sender !== win?.webContents || event.senderFrame !== win.webContents.mainFrame)
-          throw Error('Unknown frame')
-        return { name: identity.name, visits }
-      })
+      core = new Application(win, profile)
+      protocol.handle(
+        'hn-media',
+        (request) => core?.media.route(request) ?? new Response(null, { status: 410 }),
+      )
       win.on('closed', () => {
         win = undefined
       })
