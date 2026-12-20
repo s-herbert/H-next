@@ -146,6 +146,7 @@ export async function session(scenario, workflow) {
   try {
     await workflow({ dir, profile, launch })
     console.log('PASS', scenario)
+    return dir
   } finally {
     rmSync(profile, { recursive: true, force: true })
   }

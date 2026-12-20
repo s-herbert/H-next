@@ -27,7 +27,7 @@
     "package": "pnpm build && electron-builder --dir && node scripts/check-release.mjs",
     "verify": "pnpm typecheck && pnpm plugin:check && pnpm test",
     "verify:full": "pnpm verify && pnpm test:e2e && pnpm package",
-    "verify:release": "pnpm verify:full && pnpm test:dev startup plugins && pnpm test:packaged startup offline interchange plugins",
+    "verify:release": "pnpm verify:full && pnpm test:dev startup plugins && pnpm test:packaged startup offline provider interchange plugins",
     "plugin:build": "tsc -p plugins/binaurals && node scripts/plugins.mjs",
     "test:plugins": "pnpm plugin:check && pnpm test --testPathPatterns=plugin",
     "plugin:check": "pnpm plugin:build && node --test plugins/binaurals/contract.test.mjs",

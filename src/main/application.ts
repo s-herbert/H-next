@@ -24,7 +24,7 @@ import { presetOf, profileOf, settingsSchema } from '../shared/settings'
 import { isTurn } from '../shared/chat'
 import { ackSchema, actionSchema, offset, replySchema } from './actions'
 import { Scripted } from './verification/scripted'
-import { sound, fixturePath, type Fixture } from './verification/fixture'
+import { sound, fixturePath, verificationTransport, type Fixture } from './verification/fixture'
 import { identity } from './profile'
 
 import { Plugins } from './plugins/manager'
@@ -96,16 +96,12 @@ export class Application {
     )
     this.lane = new Lane(this.speech, (state) => this.emit({ kind: 'playback', state }))
     this.model =
-      __VERIFY__ && !this.fixture.demo
+      __VERIFY__ && !this.fixture.demo && !this.fixture.loopbackPort
         ? new Scripted(this.fixture.replies ?? [])
         : new Models(
             (id) => this.settings.secret(id),
             (image) => this.media.encode(image),
-            __VERIFY__
-              ? async () => {
-                  throw Error('Offline only')
-                }
-              : fetch,
+            __VERIFY__ ? verificationTransport(this.fixture.loopbackPort) : fetch,
           )
     this.registerTools()
     this.plugins = new Plugins(

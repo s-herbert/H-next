@@ -457,12 +457,15 @@ export function checks({ ready, send, expectMessage, shot, button }) {
         const samples = []
         for (let i = 0; i < 5; i++) {
           const before = await page.evaluate(() => window.__hn.scene.videoFrames)
-          await dropClip(page, clip)
+          // One real drop. Reopen the same track from the playlist after that.
+          // Each fresh Playwright file input adds its own native DOM nodes.
+          if (!i) await dropClip(page, clip)
+          else await page.locator('.track button').filter({ hasText: 'Aurora.webm' }).click()
           await page.waitForFunction(
             (n) => window.__hn.scene.video && window.__hn.scene.videoFrames > n + 2,
             before,
           )
-          await click(page, 'Media player')
+          if (!i) await click(page, 'Media player')
           await button(page, 'Close video').waitFor()
           if (!i) {
             await page.getByLabel('Video effect').selectOption('chroma')
@@ -470,7 +473,9 @@ export function checks({ ready, send, expectMessage, shot, button }) {
           }
           await click(page, 'Close video')
           await page.waitForFunction(() => !window.__hn.scene.video)
-          await close(page)
+          // Compare the same two mounted deck views after each stop.
+          await click(page, 'Audio')
+          await click(page, 'Video')
           await page.waitForFunction(() => {
             const v = window.__hn.decks().video
             return v.output === 'suspended' && !v.buffered
@@ -479,10 +484,22 @@ export function checks({ ready, send, expectMessage, shot, button }) {
             ...(await readMedia(client)),
             audio: await page.evaluate(() => window.__hn.decks()),
           }
-          assert.ok(media.videos.every((v) => !v.playing && !v.hasSource && v.readyState === 0))
+          assert.equal(media.videos.length, 1)
+          const [video] = media.videos
+          assert.ok(
+            !video.playing &&
+              !video.hasSource &&
+              video.readyState === 0 &&
+              video.networkState === 0,
+          )
           samples.push(media)
         }
         writeFileSync(path('samples.json'), JSON.stringify(samples, null, 2))
+        assert.ok(
+          samples.at(-1).dom.jsEventListeners <= samples[0].dom.jsEventListeners,
+          'Repeated playback retained listeners',
+        )
+        await close(page)
         await client.detach()
       })
       await launch('playlist', {}, async (page) => {
@@ -560,6 +577,7 @@ async function dropClip(page, path) {
 // The player uses a detached video element. A DOM node count alone would
 // miss a decoder still playing or holding a source after the player closes.
 async function readMedia(client) {
+  await client.send('HeapProfiler.collectGarbage')
   const objectGroup = 'video-sample'
   try {
     const { result } = await client.send('Runtime.evaluate', {

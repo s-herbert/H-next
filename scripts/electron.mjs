@@ -1,6 +1,8 @@
 import { pluginChecks } from './plugin-workflows.mjs'
 import { checks } from './core-workflows.mjs'
+import { localProvider } from './provider-workflow.mjs'
 import { session } from './session.mjs'
+import { writeReview } from './review.mjs'
 import assert from 'node:assert/strict'
 
 async function ready(page) {
@@ -48,6 +50,7 @@ const shot = async (page, path) => {
   await page.screenshot({ path, scale: 'css' })
 }
 const workflows = {
+  provider: localProvider({ ready, send, expectMessage, button }),
   ...pluginChecks({ ready, send, expectMessage, shot, button }),
   ...checks({ ready, send, expectMessage, shot, button }),
   async startup({ launch }) {
@@ -104,7 +107,9 @@ const workflows = {
   },
 }
 const selection = process.argv.slice(2)
+const evidence = {}
 for (const name of selection.length ? selection : Object.keys(workflows)) {
   assert.ok(Object.hasOwn(workflows, name), 'Unknown workflow ' + name)
-  await session(name, workflows[name])
+  evidence[name] = await session(name, workflows[name])
 }
+if (!selection.length) writeReview(evidence)

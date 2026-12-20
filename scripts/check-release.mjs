@@ -16,6 +16,7 @@ for (const marker of [
   'HN_FIXTURE',
   'HN_PROFILE',
   'HN_DEV_URL',
+  'loopbackPort',
   'hn:diagnostics',
   'window.__hn',
 ]) {
