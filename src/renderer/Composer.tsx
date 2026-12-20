@@ -1,33 +1,47 @@
-import { useEffect, useRef, useState } from 'react'
+import { Dictation, type DictationPhase } from './audio/dictation'
+import { useEffect, useMemo, useLayoutEffect, useRef, useState } from 'react'
 import { ArrowUp, LoaderCircle, Mic, Paperclip, Square, X } from 'lucide-react'
 import { useApp } from './Session'
 import { Icon } from './components'
 
 export function Composer() {
-  const { state, act, draft, setDraft, notify, busy, live } = useApp()
+  const { state, act, draft, setDraft, notify, busy, live, importing } = useApp()
   const element = useRef<HTMLTextAreaElement>(null)
   const picker = useRef<HTMLInputElement>(null)
   const [image, setImage] = useState<File>()
-  const [recording, setRecording] = useState(false)
-  const [transcribing, setTranscribing] = useState(false)
-  const recorder = useRef<MediaRecorder | undefined>(undefined)
+  const [dictation, setDictation] = useState<DictationPhase>('idle')
+  const recording = dictation === 'recording',
+    transcribing = dictation === 'transcribing' || dictation === 'requesting'
+  const mic = useMemo(
+    () =>
+      new Dictation({
+        allow: async () => !!(await act({ type: 'allowMic' })),
+        open: () => navigator.mediaDevices.getUserMedia({ audio: true }),
+        create: (stream) => new MediaRecorder(stream, { mimeType: 'audio/webm;codecs=opus' }),
+        transcribe: async (bytes) => (await act({ type: 'transcribe', bytes }))?.text,
+        received: (text) => {
+          setDraft((previous) => (previous ? previous + ' ' + text : text))
+          element.current?.focus()
+        },
+        update: setDictation,
+        error: () => notify('Microphone unavailable. Check device permission.'),
+      }),
+    [act, notify, setDraft],
+  )
+  const session = useRef(0)
   const sending = useRef(false)
   useEffect(() => {
     const textarea = element.current!
     textarea.style.height = '0px'
     textarea.style.height = Math.min(148, textarea.scrollHeight) + 'px'
   }, [draft])
-  useEffect(() => {
+  useLayoutEffect(() => {
     setImage(undefined)
     return () => {
-      const r = recorder.current
-      if (r) {
-        r.onstop = null
-        r.stream.getTracks().forEach((t) => t.stop())
-        recorder.current = undefined
-      }
+      session.current++
+      mic.cancel()
     }
-  }, [state.conversation.id])
+  }, [state.conversation.id, mic])
   const choose = (file?: File) => {
     if (!file) return
     if (
@@ -39,58 +53,23 @@ export function Composer() {
     }
     setImage(file)
   }
-  const mic = async () => {
-    if (recording) {
-      recorder.current?.stop()
-      return
-    }
-    if (!(await act({ type: 'allowMic' }))) return
-    let stream: MediaStream | undefined
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true })
-      const r = (recorder.current = new MediaRecorder(stream, {
-        mimeType: 'audio/webm;codecs=opus',
-      }))
-      const chunks: Blob[] = []
-      r.ondataavailable = (e) => {
-        if (e.data.size) chunks.push(e.data)
-      }
-      const timer = setTimeout(() => {
-        if (r.state === 'recording') r.stop()
-      }, 120000)
-      r.onstop = async () => {
-        clearTimeout(timer)
-        r.stream.getTracks().forEach((t) => t.stop())
-        setRecording(false)
-        recorder.current = undefined
-        setTranscribing(true)
-        try {
-          const bytes = new Uint8Array(await new Blob(chunks).arrayBuffer())
-          const result = await act({ type: 'transcribe', bytes })
-          if (result?.text) setDraft((previous) => (previous ? previous + ' ' : '') + result.text)
-        } finally {
-          setTranscribing(false)
-          element.current?.focus()
-        }
-      }
-      r.start()
-      setRecording(true)
-    } catch {
-      stream?.getTracks().forEach((t) => t.stop())
-      notify('Microphone unavailable. Check device permission.')
-    }
-  }
   const send = async () => {
     if (busy || sending.current || recording || (!draft.trim() && !image)) return
     sending.current = true
+    const generation = session.current
+    const text = draft
     try {
       const attachment = image
         ? { name: image.name, bytes: new Uint8Array(await image.arrayBuffer()) }
         : undefined
-      const text = draft
-      setDraft('')
-      setImage(undefined)
-      await act({ type: 'send', text, attachment })
+      if (generation !== session.current) return
+      await act({ type: 'send', text, attachment }, 'newer', () => {
+        if (generation !== session.current) return
+        setDraft((value) => (value.startsWith(text) ? value.slice(text.length) : value))
+        setImage((file) => (file === image ? undefined : file))
+      })
+    } catch {
+      notify('Could not read this attachment. Choose it again.')
     } finally {
       sending.current = false
       element.current?.focus()
@@ -110,11 +89,13 @@ export function Composer() {
           <i />
           <i />
           <i />
-          {live?.phase === 'listening'
-            ? 'Waiting for speech'
-            : live?.phase === 'tools'
-              ? 'Running action'
-              : 'Writing'}
+          {importing !== undefined
+            ? 'Importing ' + importing.toLocaleString()
+            : live?.phase === 'listening'
+              ? 'Waiting for speech'
+              : live?.phase === 'tools'
+                ? 'Running action'
+                : 'Writing'}
         </div>
       )}
       <form
@@ -165,11 +146,11 @@ export function Composer() {
           disabled={transcribing}
           icon={recording ? Square : transcribing ? LoaderCircle : Mic}
           label={recording ? 'Stop dictation' : 'Dictate'}
-          onClick={() => void mic()}
+          onClick={() => void mic.toggle()}
         />
         {busy ? (
           <Icon
-            label="Stop generating"
+            label={importing === undefined ? 'Stop generating' : 'Cancel transfer'}
             icon={Square}
             className="send"
             onClick={() => void act({ type: 'cancel' })}

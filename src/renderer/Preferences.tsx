@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react'
 import { ChevronsUpDown, KeyRound, Plus, Trash2, Volume2 } from 'lucide-react'
 import {
+  profile,
   profileOf,
+  reasoningProfile,
   type Credential,
   type CredentialChanges,
   type Profile,
@@ -75,7 +77,9 @@ function Providers({ value, set, keys, update }: Props & Secrets) {
   const same = previous?.protocol === p.protocol && previous?.baseUrl === p.baseUrl
   function add() {
     const newProfile = {
-      ...(p.protocol === 'demo' ? value.profiles.find((item) => item.protocol === 'openai')! : p),
+      ...(p.protocol === 'demo'
+        ? profile('new', 'New provider', 'openai', 'http://127.0.0.1:1234/v1', 'local-model', false)
+        : p),
       id: crypto.randomUUID(),
       name: 'New provider',
     }
@@ -118,10 +122,11 @@ function Providers({ value, set, keys, update }: Props & Secrets) {
                 value={p.protocol}
                 onChange={(e) => {
                   update(key)
-                  change({ protocol: e.target.value as Profile['protocol'] })
+                  change({ protocol: e.target.value as Profile['protocol'], effort: undefined })
                 }}
               >
-                <option value="openai">OpenAI compatible</option>
+                <option value="responses">Responses</option>
+                <option value="openai">Chat Completions</option>
                 <option value="anthropic">Anthropic</option>
                 <option value="gemini">Gemini</option>
               </select>
@@ -158,23 +163,47 @@ function Providers({ value, set, keys, update }: Props & Secrets) {
               on={p.tools}
               change={(tools) => change({ tools })}
             />
-            <Slider
-              label="Temperature"
-              value={p.temperature}
-              min={0}
-              max={p.protocol === 'anthropic' ? 1 : 2}
-              step={0.05}
-              change={(temperature) => change({ temperature })}
-            />
-            {p.protocol !== 'anthropic' && (
-              <Slider
-                label="Top P"
-                value={p.topP}
-                min={0}
-                max={1}
-                step={0.01}
-                change={(topP) => change({ topP })}
-              />
+            {p.protocol === 'responses' && (
+              <Field
+                label="Reasoning effort"
+                detail="Use the provider default unless your model supports a specific level."
+              >
+                <select
+                  aria-label="Reasoning effort"
+                  value={p.effort ?? ''}
+                  onChange={(e) =>
+                    change({ effort: (e.target.value || undefined) as Profile['effort'] })
+                  }
+                >
+                  <option value="">Provider default</option>
+                  <option value="low">Low</option>
+                  <option value="medium">Medium</option>
+                  <option value="high">High</option>
+                  <option value="xhigh">Extra high</option>
+                </select>
+              </Field>
+            )}
+            {!reasoningProfile(p) && (
+              <>
+                <Slider
+                  label="Temperature"
+                  value={p.temperature}
+                  min={0}
+                  max={p.protocol === 'anthropic' ? 1 : 2}
+                  step={0.05}
+                  change={(temperature) => change({ temperature })}
+                />
+                {p.protocol !== 'anthropic' && (
+                  <Slider
+                    label="Top P"
+                    value={p.topP}
+                    min={0}
+                    max={1}
+                    step={0.01}
+                    change={(topP) => change({ topP })}
+                  />
+                )}
+              </>
             )}
             <div className="row">
               <Field label="Max output tokens">

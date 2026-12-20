@@ -471,7 +471,7 @@ export function App() {
             <button className="speaking-pill" onClick={() => toggle('queue')}>
               <AudioLines size={16} />
               {playback.current
-                ? 'Voice ' + (playback.queue.length ? '· ' + playback.queue.length : '')
+                ? 'Voice ' + (playback.waiting ? '· ' + playback.waiting : '')
                 : 'Speech unavailable'}
             </button>
           )}

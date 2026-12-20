@@ -1,10 +1,12 @@
 import { app, dialog, ipcMain, safeStorage, type BrowserWindow } from 'electron'
-import { readFile, writeFile, stat } from 'node:fs/promises'
+import { writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { z } from 'zod'
 import { Conversations } from './chat/conversations'
-import { exportJsonl, importJsonl } from './chat/sillyTavern'
+import { importFile } from './chat/transfer'
+import { exportJsonl } from './chat/sillyTavern'
 import { Database } from './database'
+import { Stories } from './chat/presets'
 import { Preferences } from './settings'
 import { Media, extensions } from './media/store'
 import { builtins } from './media/tools'
@@ -35,6 +37,7 @@ export class Application {
   readonly db: Database
   readonly chat: Conversations
   readonly settings: Preferences
+  private stories: Stories
   readonly turns: Turns
   readonly media: Media
   private readonly visits: number
@@ -50,8 +53,10 @@ export class Application {
   private coreTools: (() => void)[] = []
   private micDeadline = 0
   private operation?: AbortController
+  private ingest?: ReturnType<typeof importFile>
   private locked = false
   private closing = false
+  private rendererEpoch = 0
   private emit = (event: Event) => {
     if (!this.win.isDestroyed() && !this.win.webContents.isDestroyed())
       this.win.webContents.send('hn:event', event)
@@ -63,9 +68,6 @@ export class Application {
     this.db = new Database(join(profile, 'presence.sqlite'))
     this.visits = this.db.read('visits', 0) + 1
     this.db.write('visits', this.visits)
-    this.db.run(
-      "DELETE FROM images WHERE id NOT IN (SELECT json_extract(image,'$.id') FROM messages WHERE image IS NOT NULL)",
-    )
     this.chat = new Conversations(this.db)
     this.settings = new Preferences(
       this.db,
@@ -81,7 +83,9 @@ export class Application {
           }
         : safeStorage,
     )
+    this.stories = new Stories(this.chat, this.settings)
     this.media = new Media(this.db, this.emit)
+    this.media.discardUnused()
     this.cache = new SpeechCache(join(profile, 'speech.sqlite'))
     this.voices = new Voices(this.cache, (id) => this.settings.secret(id))
     this.speech = new BridgeSpeech(
@@ -125,7 +129,7 @@ export class Application {
     )
     this.turns = new Turns({
       chat: this.chat,
-      settings: () => this.settings.value,
+      settings: () => this.stories.value,
       tools: this.tools,
       model: this.model,
       lane: this.lane,
@@ -162,9 +166,22 @@ export class Application {
       })
     }
 
-    handle('plugins-ready', () => this.plugins.ready())
+    handle('plugins-ready', async () => {
+      if (this.rendererEpoch++ > 0) {
+        // A replacement page can never acknowledge the previous page’s media.
+        this.micDeadline = 0
+        this.operation?.abort()
+        this.lane.stop()
+        this.media.detach()
+        await this.turns.cancel()
+        await this.ingest?.catch(() => {})
+      }
+      if (!this.closing) await this.plugins.ready()
+    })
     handle('plugin', async (raw) => {
       const input = pluginAction.parse(raw)
+      if (this.ingest && input.type !== 'control') await this.ingest.catch(() => {})
+      if (this.closing) return
       if (input.type !== 'pick') return this.plugins.act(input)
       const path = __VERIFY__
         ? fixturePath(this.profile, this.fixture.plugin ?? 'plugin.zip')
@@ -195,7 +212,7 @@ export class Application {
     handle('list', (value) => this.chat.list(50, offset.parse(value)))
     handle('history', (value) => this.history(offset.parse(value)))
     handle('preview', async (raw) => {
-      const draft = raw ? settingsSchema.parse(raw) : this.settings.value
+      const draft = raw ? settingsSchema.parse(raw) : this.stories.value
       const values = variables(draft, {
         ...(await this.context()),
         lastMessage: this.chat.active?.content ?? '',
@@ -242,6 +259,7 @@ export class Application {
     if (__VERIFY__)
       handle('diagnostics', () => ({
         requests: this.model instanceof Scripted ? this.model.requests : [],
+        offered: this.model instanceof Scripted ? this.model.offered : [],
         status: this.read(),
         plugins: this.plugins.diagnostics(),
         media: this.media.state(),
@@ -267,12 +285,15 @@ export class Application {
       outcomes: active ? tree.children(active.id).filter((m) => !isTurn(m)) : [],
       sidequest,
       count: tree.byId.size,
-      settings: this.settings.value,
+      settings: this.stories.value,
       secure: this.settings.secure,
       configured: this.settings.configured(),
       busy: this.busy,
       playback: this.lane.state,
       tools: this.tools.entries().map((t) => t.name),
+      toolInfo: this.tools
+        .entries()
+        .map(({ owner, name, description }) => ({ owner, name, description })),
       plugins: this.plugins.view(),
     }
   }
@@ -343,18 +364,21 @@ export class Application {
       }
     }
     if (this.busy) throw Error('Wait for the current action or cancel it first')
+    const epoch = this.rendererEpoch
     this.locked = true
     try {
       switch (input.type) {
         case 'create': {
           this.lane.stop()
-          const preset = presetOf(this.settings.value)
+          const settings = this.stories.value
+          const preset = presetOf(settings)
           chat.create(input.title, preset.user, preset.character)
+          this.stories.bind(preset)
           if (preset.greeting.trim())
             chat.add({
               role: 'assistant',
               speaker: preset.character,
-              content: expand(preset.greeting, variables(this.settings.value)),
+              content: expand(preset.greeting, variables(settings)),
             })
           break
         }
@@ -387,7 +411,11 @@ export class Application {
           const image = input.attachment
             ? this.media.image(input.attachment.bytes, input.attachment.name)
             : undefined
-          await this.turns.run({ type: 'send', text: input.text, image })
+          try {
+            await this.turns.run({ type: 'send', text: input.text, image })
+          } finally {
+            if (image) this.media.discardUnused(image.id)
+          }
           break
         }
         case 'continue':
@@ -415,7 +443,7 @@ export class Application {
         case 'summary':
           return { text: await this.summary() }
         case 'save':
-          this.settings.save(input.settings, input.keys)
+          this.stories.save(input.settings, input.keys)
           this.registerTools()
           break
         case 'purgeVoice':
@@ -429,6 +457,7 @@ export class Application {
       return {}
     } finally {
       this.locked = false
+      if (epoch !== this.rendererEpoch && !this.closing) this.emit({ kind: 'refresh' })
     }
   }
   private async summary() {
@@ -476,17 +505,32 @@ export class Application {
           })
         ).filePaths[0]
     if (!path) return { cancelled: true }
-    if ((await stat(path)).size > 100 * 1024 * 1024)
-      throw Error('Choose a JSONL file up to 100 MiB')
-    const text = await readFile(path, 'utf8')
+    if (this.closing) return { cancelled: true }
     this.lane.stop()
-    const summary = importJsonl(this.chat, text, basename(path, '.jsonl'))
-    return {
-      notice:
-        `Imported ${summary.count} messages and ${summary.swipes} swipes.` +
-        (summary.corrected
-          ? ' Kept the visible version of ' + summary.corrected + ' edited messages.'
-          : ''),
+    const op = (this.operation = new AbortController())
+    this.media.holdWrites(true)
+    const progress = (count?: number) => this.emit({ kind: 'importing', count })
+    try {
+      progress(0)
+      this.ingest = importFile(this.profile, path, op.signal, progress)
+      const summary = await this.ingest
+      if (this.closing) return { cancelled: true }
+      this.chat.open(summary.id)
+      return {
+        notice:
+          `Imported ${summary.count} messages and ${summary.swipes} swipes.` +
+          (summary.corrected
+            ? ' Kept the visible version of ' + summary.corrected + ' edited messages.'
+            : ''),
+      }
+    } catch (error) {
+      if (op.signal.aborted) return { cancelled: true, notice: 'Import cancelled' }
+      throw error
+    } finally {
+      this.ingest = undefined
+      this.operation = undefined
+      this.media.holdWrites(false)
+      progress()
     }
   }
   private async exportChat(): Promise<Result> {
@@ -523,6 +567,7 @@ export class Application {
     this.operation?.abort()
     this.lane.stop()
     await this.turns.cancel()
+    await this.ingest?.catch(() => {})
     await this.plugins.close()
     this.media.close()
     this.cache.close()

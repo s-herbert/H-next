@@ -5,6 +5,16 @@ const schema = [
   `CREATE TABLE preferences(key TEXT PRIMARY KEY,value TEXT NOT NULL CHECK(json_valid(value))) STRICT;`,
   chatSchema,
   `CREATE TABLE images(id TEXT PRIMARY KEY,mime TEXT NOT NULL,bytes BLOB NOT NULL) STRICT;`,
+  `CREATE TABLE story_prompts(
+    conversation TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+    selected TEXT NOT NULL,
+    local TEXT CHECK(local IS NULL OR json_valid(local))
+  ) STRICT;`,
+  `CREATE INDEX attachments ON messages(json_extract(image,'$.id')) WHERE image IS NOT NULL;
+  CREATE TRIGGER release_attachment AFTER DELETE ON messages WHEN old.image IS NOT NULL BEGIN
+    DELETE FROM images WHERE id=json_extract(old.image,'$.id')
+    AND NOT EXISTS (SELECT 1 FROM messages WHERE image IS NOT NULL AND json_extract(image,'$.id')=images.id);
+  END;`,
 ]
 
 export class Database {

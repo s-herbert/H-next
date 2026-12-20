@@ -7,7 +7,7 @@ import {
 } from './DeckTransitionAnimator'
 import { SwipeTransitionAnimator } from './SwipeTransitionAnimator'
 import { landscape } from './landscape'
-import { layout, paint } from './layout'
+import { createLayout, paint } from './layout'
 import { screenVertex, ambient, wordVertex, wordFragment } from './shaders'
 
 type GL = WebGL2RenderingContext
@@ -122,16 +122,45 @@ export function createStage(
   }
   const births = new Map<number, number>()
   let pageIndex = 0
+  let compose: ReturnType<typeof createLayout> | undefined
+  let videoCallback: number | undefined
+  let frameReady = false
+  function follow(video: HTMLVideoElement | null) {
+    if (!video) return
+    videoCallback = video.requestVideoFrameCallback(() => {
+      if (disposed || input?.video !== video) return
+      frameReady = true
+      dirty = true
+      follow(video)
+    })
+  }
+  function unfollow() {
+    if (videoCallback !== undefined) input?.video?.cancelVideoFrameCallback(videoCallback)
+    videoCallback = undefined
+  }
   function update(next: StageInput) {
     const old = input
     newSky ||= old?.display.scene !== next.display.scene
     const moved = old?.key !== next.key || old?.page !== next.page
+    if (
+      old?.key !== next.key ||
+      old?.display.font !== next.display.font ||
+      old.display.size !== next.display.size
+    )
+      compose = undefined
     changed ||=
       moved ||
       old?.text !== next.text ||
       old?.highlight !== next.highlight ||
       old?.display.font !== next.display.font ||
       old?.display.size !== next.display.size
+    if (old?.display.motion && !next.display.motion) {
+      // Settle all word reveals before the last frame of a still scene.
+      animation?.cancel()
+      outgoing.count = 0
+      births.clear()
+      changed = true
+    }
     if (moved) {
       births.clear()
       if (old && next.display.motion && current.count && old.text) {
@@ -150,13 +179,25 @@ export function createStage(
       }
     }
     if (old?.video !== next.video) {
+      unfollow()
+      follow(next.video)
+      frameReady = true
       gl.deleteTexture(frame)
       frame = texture(gl)
       lastFrame = -1
       inspector.video = false
     }
+    dirty ||=
+      changed ||
+      newSky ||
+      old?.video !== next.video ||
+      old?.cover !== next.cover ||
+      old?.media.effect !== next.media.effect ||
+      old?.media.fit !== next.media.fit ||
+      old?.display.motion !== next.display.motion ||
+      old?.display.dim !== next.display.dim ||
+      old?.display.speed !== next.display.speed
     input = next
-    dirty = true
   }
   function resize() {
     const width = canvas.clientWidth,
@@ -170,6 +211,7 @@ export function createStage(
     if ((width === w && height === h && ratio === dpr) || !width || !height) return
     w = width
     h = height
+    compose = undefined
     ratio = dpr
     canvas.width = Math.round(w * ratio)
     canvas.height = Math.round(h * ratio)
@@ -180,7 +222,8 @@ export function createStage(
   }
   function refresh(v: StageInput, now: number) {
     changed = false
-    const laid = layout(scratch, v.text, w, h, v.display)
+    compose ??= createLayout(scratch, w, h, v.display)
+    const laid = compose(v.text)
     const pages = laid.pages.length
     const page = v.page < 0 ? pages - 1 : Math.min(pages - 1, v.page)
     if (pageIndex !== page) births.clear()
@@ -244,7 +287,8 @@ export function createStage(
     let mx = 0,
       my = 0
     if (showVideo) {
-      if (video.currentTime !== lastFrame) {
+      if (frameReady || lastFrame < 0) {
+        frameReady = false
         upload(gl, frame, video)
         lastFrame = video.currentTime
         inspector.videoFrames++
@@ -287,9 +331,7 @@ export function createStage(
       input &&
       w &&
       h &&
-      (dirty ||
-        animation?.isTransitioning ||
-        (input.video ? dt >= 15 : input.display.motion && dt >= 32))
+      (dirty || animation?.isTransitioning || (input.display.motion && dt >= 32))
     ) {
       try {
         draw(input, now, dt)
@@ -312,6 +354,7 @@ export function createStage(
   }
   canvas.addEventListener('webglcontextlost', onLost)
   const onFonts = () => {
+    compose = undefined
     changed = true
     dirty = true
   }
@@ -322,6 +365,7 @@ export function createStage(
     inspector,
     dispose() {
       disposed = true
+      unfollow()
       cancelAnimationFrame(raf)
       canvas.removeEventListener('webglcontextlost', onLost)
       observer.disconnect()

@@ -11,6 +11,7 @@ type End = 'complete' | 'cancelled' | 'speech-failed'
 interface Entry {
   clip: Clip
   group: Batch
+  preparation?: AbortController
   prepared?: Promise<{ audio: PreparedSpeech } | { error: unknown }>
 }
 export function pronounce(text: string, s: SpeechSettings) {
@@ -22,6 +23,7 @@ const view = (e: Entry) => e.clip
 export class Lane {
   private items: Entry[] = []
   private busy = false
+  private scheduled = false
   private playing = false
   private lastError?: string
   private readonly groups = new Set<Batch>()
@@ -30,23 +32,29 @@ export class Lane {
     private readonly update: (state: PlaybackView) => void = () => {},
   ) {}
   get state(): PlaybackView {
-    const [first, ...queued] = this.items
+    const first = this.items[0]
     return {
       current: first?.clip,
-      queue: queued.map(view),
+      queue: this.items.slice(1, 121).map(view),
+      waiting: Math.max(0, this.items.length - 1),
       phase: !first ? 'idle' : this.playing ? 'playing' : 'preparing',
       error: this.lastError,
     }
   }
   private notify() {
-    this.update(this.state)
+    if (this.scheduled) return
+    this.scheduled = true
+    queueMicrotask(() => {
+      this.scheduled = false
+      this.update(this.state)
+    })
   }
   batch(messageId: string, settings: SpeechSettings, signal?: AbortSignal) {
     const batch = new Batch(this, messageId, settings)
     this.groups.add(batch)
     const cancel = () => batch.terminate('cancelled')
     signal?.addEventListener('abort', cancel, { once: true })
-    void batch.done.then(() => {
+    void batch.released.then(() => {
       signal?.removeEventListener('abort', cancel)
       this.groups.delete(batch)
     })
@@ -70,7 +78,8 @@ export class Lane {
     for (const item of this.items.slice(0, 2)) {
       if (item.prepared) continue
       const { clip, group } = item
-      const signal = group.signal
+      item.preparation = new AbortController()
+      const signal = AbortSignal.any([group.signal, item.preparation.signal])
       item.prepared = Promise.resolve()
         .then(() => {
           signal.throwIfAborted()
@@ -125,13 +134,36 @@ export class Lane {
     this.notify()
   }
   remove(id: string) {
-    this.items.find((item) => item.clip.id === id)?.group.terminate('cancelled')
+    const i = this.items.findIndex((item) => item.clip.id === id)
+    if (i < 0) return
+    if (i === 0) {
+      this.items[i].group.terminate('cancelled')
+      return
+    }
+    const [skipped] = this.items.splice(i, 1)
+    skipped.preparation?.abort()
+    skipped.group.omit(1, false)
+    this.prefetch()
+    this.notify()
   }
   clear() {
-    for (const group of new Set(this.items.slice(1).map((e) => e.group)))
-      if (group !== this.items[0]?.group) group.terminate('cancelled')
+    const active = this.items[0]?.group
+    const removed = this.items.splice(1)
+    const queued = new Set<Batch>()
+    let same = 0
+    for (const item of removed) {
+      if (item.group === active) {
+        item.preparation?.abort()
+        same++
+      } else queued.add(item.group)
+    }
+    if (same) active?.omit(same, true)
+    for (const group of queued) group.terminate('cancelled')
+    this.notify()
   }
   stop() {
+    this.items.length = 0
+    this.playing = false
     for (const batch of [...this.groups]) batch.terminate('cancelled')
   }
 }
@@ -142,6 +174,12 @@ class Batch {
   private resolve!: (status: End) => void
   readonly done = new Promise<End>((r) => {
     this.resolve = r
+  })
+  // A skipped sentence settles deferred tools immediately. The remaining clips
+  // still belong to this batch for Stop and turn cancellation until they finish.
+  private release!: () => void
+  readonly released = new Promise<void>((resolve) => {
+    this.release = resolve
   })
   private buffer = ''
   private start = 0
@@ -186,12 +224,25 @@ class Batch {
     if (!this.sealed) {
       if (this.buffer.length) this.emit(this.buffer.length)
       this.sealed = true
-      if (!this.pending) this.resolve('complete')
+      if (!this.pending) this.end('complete')
     }
     return this.done
   }
   completeClip() {
-    if (--this.pending === 0 && this.sealed) this.resolve('complete')
+    if (--this.pending === 0 && this.sealed) this.end('complete')
+  }
+  omit(count: number, truncate: boolean) {
+    this.pending -= count
+    if (truncate) {
+      this.sealed = true
+      this.buffer = ''
+    }
+    this.resolve('cancelled')
+    if (this.pending === 0 && this.sealed) this.release()
+  }
+  private end(status: End) {
+    this.resolve(status)
+    this.release()
   }
   terminate(status: End) {
     if (this.signal.aborted) return
@@ -199,6 +250,6 @@ class Batch {
     this.buffer = ''
     this.controller.abort()
     this.lane.discard(this)
-    this.resolve(status)
+    this.end(status)
   }
 }

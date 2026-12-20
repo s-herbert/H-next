@@ -12,6 +12,7 @@ export type SpeechRequest = Clip & { audio: PreparedSpeech; rate: number; volume
 export interface PlaybackView {
   current?: Clip
   queue: Clip[]
+  waiting: number
   phase: 'idle' | 'preparing' | 'playing'
   error?: string
 }

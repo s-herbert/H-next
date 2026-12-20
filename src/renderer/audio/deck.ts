@@ -14,7 +14,9 @@ export class Deck {
   private state: State
   private listeners = new Set<() => void>()
   private context?: AudioContext
+  private source?: MediaElementAudioSourceNode
   private delay?: DelayNode
+  private audible = false
   analyser?: AnalyserNode
   private current?: string
   private startAt = 0
@@ -32,6 +34,7 @@ export class Deck {
     el.addEventListener('error', () => {
       if (!this.current) return
       const error = 'Unable to play this file. Check its location and format.'
+      this.output(false)
       this.state = { ...this.state, error }
       this.warn(error)
       this.sync()
@@ -52,7 +55,14 @@ export class Deck {
       'ratechange',
     ])
       el.addEventListener(event, () => this.sync())
+    el.addEventListener('pause', () => {
+      if (el.paused) this.output(false)
+    })
+    el.addEventListener('playing', () => {
+      if (!el.paused) this.output(true)
+    })
     el.addEventListener('ended', () => {
+      this.output(false)
       if (this.state.progress.settings.loop === 'one') {
         el.currentTime = 0
         this.command({ action: 'play' })
@@ -98,18 +108,47 @@ export class Deck {
     } else if (this.current && !player.tracks.some((t) => t.id === this.current)) this.close()
     else this.notify()
   }
+  // One source node per media element. Suspend the device while idle and
+  // discard any samples still buffered for the previous track.
+  private output(active: boolean) {
+    const ctx = this.context
+    if (!ctx || this.disposed || ctx.state === 'closed' || active === this.audible) return
+    this.audible = active
+    void (active ? ctx.resume() : ctx.suspend()).catch(() => {
+      if (!this.disposed) this.warn('Audio output is unavailable.')
+    })
+  }
+  private resetDelay() {
+    this.source?.disconnect()
+    this.delay?.disconnect()
+    this.delay = undefined
+  }
   private connect() {
     if (!this.context) {
       const ctx = (this.context = new AudioContext())
-      const source = ctx.createMediaElementSource(this.element)
-      this.delay = ctx.createDelay(2)
-      this.delay.delayTime.value = this.state.progress.settings.delay
+      this.source = ctx.createMediaElementSource(this.element)
       this.analyser = ctx.createAnalyser()
       this.analyser.fftSize = 256
       this.analyser.smoothingTimeConstant = 0.81
-      source.connect(this.delay).connect(this.analyser).connect(ctx.destination)
+      this.analyser.connect(ctx.destination)
     }
-    if (this.context.state === 'suspended') void this.context.resume()
+    if (!this.delay) {
+      this.delay = this.context.createDelay(2)
+      this.delay.delayTime.value = this.state.progress.settings.delay
+      this.source!.connect(this.delay).connect(this.analyser!)
+    }
+    this.output(true)
+  }
+  inspect() {
+    const bins = new Uint8Array(128)
+    this.analyser?.getByteFrequencyData(bins)
+    return {
+      output: this.context?.state,
+      buffered: !!this.delay,
+      energy: Math.max(...bins),
+      playing: this.state.progress.playing,
+      time: this.state.progress.time,
+    }
   }
   private apply() {
     const s = this.state.progress.settings
@@ -137,15 +176,17 @@ export class Deck {
       await this.element.play()
     } catch (error) {
       if (id !== this.current || (error instanceof Error && error.name === 'AbortError')) return
+      this.output(false)
       throw Error('Playback failed. Choose another file or press Play again.')
     }
     this.sync()
   }
-  async select(id: string, play = true, at = 0): Promise<void> {
+  async select(id: string, play = true, at = 0, remember = true): Promise<void> {
     if (!this.state.tracks.some((t) => t.id === id))
       throw Error('This track is no longer available')
-    if (this.current && this.current !== id)
+    if (remember && this.current && this.current !== id)
       this.previous = [...this.previous.slice(-49), this.current]
+    this.resetDelay()
     this.current = id
     this.startAt = at
     this.state = { ...this.state, error: undefined }
@@ -171,9 +212,11 @@ export class Deck {
     } else if (shuffle && tracks.length > 1)
       track = tracks[(i + 1 + Math.floor(Math.random() * (tracks.length - 1))) % tracks.length]
     track ??= tracks[(i + dir + tracks.length) % tracks.length]
-    return this.select(track.id)
+    return this.select(track.id, true, 0, !(shuffle && dir === -1))
   }
   close() {
+    this.output(false)
+    this.resetDelay()
     this.current = undefined
     this.startAt = 0
     this.element.pause()
@@ -242,7 +285,6 @@ export class Deck {
     this.listeners.clear()
     this.close()
     this.analyser?.disconnect()
-    this.delay?.disconnect()
     void this.context?.close()
   }
 }

@@ -1,5 +1,5 @@
 import type { Conversation, Message, SearchHit, Sidequest, Summary } from './chat'
-import type { Credential, Settings, CredentialChanges } from './settings'
+import type { Credential, Settings, CredentialChanges, ToolInfo } from './settings'
 import type { MediaEvent, MediaState, Progress, PlayerReply } from './media'
 import type { PlaybackView, SpeechRequest } from './playback'
 
@@ -31,6 +31,7 @@ export interface Snapshot {
   busy: boolean
   playback: PlaybackView
   tools: string[]
+  toolInfo: ToolInfo[]
   plugins: PluginsView
 }
 export interface HistoryRow extends Message {
@@ -82,6 +83,7 @@ export type Event =
   | MediaEvent
   | { kind: 'speech'; request: SpeechRequest | { stop: string } }
   | { kind: 'playback'; state: PlaybackView }
+  | { kind: 'importing'; count?: number }
   | { kind: 'refresh' }
   | { kind: 'notice'; text: string }
 export interface Bridge {

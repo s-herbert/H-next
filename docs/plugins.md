@@ -8,6 +8,8 @@ Under **Plugin settings**, choose a preset or set a custom difference. Saving re
 
 Add `{{binaural.status}}` to a block under **Prompts → Blocks** to expose playback state and elapsed time to the model. A tool-enabled model can use `play_binaural` or `stop_binaural`. It can request a preset (delta, deep_theta, theta, alpha or focus) or pass `baseFreq` in 80–250 Hz, `beatFreq` in 0.5–40 Hz and `volume` of low, med or full. Both actions wait for the associated speech batch to finish. Skipped or failed speech prevents that batch's deferred effects. A replay chip can trigger the saved arguments. No microphone, account or model is needed to play the tones manually.
 
+Under **Prompts → Tools**, switch individual actions off for a story or edit their model instructions. Manual controls still work. The prompt preset remembers these rules while a plugin is absent. After a reinstall, its tools recover the rules with matching plugin and action names. **Reset** clears an override. These preset rules are separate from the plugin's own saved settings.
+
 Under **Manage installation**, removing the plugin leaves its settings and namespaced data in place by default. The delete switch removes both across the profile. Conversation text, previous tool requests and tool results remain part of chat history. Unavailable actions appear disabled. Unresolved variables remain literal.
 
 ## Trust and distribution

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { appendFileSync, writeFileSync, copyFileSync } from 'node:fs'
+import { zipSync, unzipSync } from 'fflate'
+import { appendFileSync, writeFileSync, copyFileSync, readFileSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 
 const state = (page) => page.evaluate(() => window.presence.diagnostics())
@@ -52,6 +53,59 @@ export function pluginChecks({ ready, send, expectMessage, button, shot }) {
     assert.equal((await modules(page))[0].audio, undefined)
   }
   return {
+    async localPlugins({ launch, profile }) {
+      const files = unzipSync(readFileSync('artifacts/plugins/binaurals.zip'))
+      const manifest = JSON.parse(Buffer.from(files['manifest.json']).toString())
+      const local = (name, apiVersion) => ({
+        ...files,
+        'manifest.json': Buffer.from(JSON.stringify({ ...manifest, name, apiVersion })),
+      })
+      const path = join(profile, 'folder')
+      mkdirSync(path)
+      for (const [name, contents] of Object.entries(local('Local tones', '^9')))
+        writeFileSync(join(path, name), contents)
+      await launch('folder', { plugin: 'folder' }, async (page) => {
+        await ready(page)
+        await click(page, 'Plugins')
+        await click(page, 'Choose folder')
+        await page.getByText('Needs update', { exact: true }).waitFor()
+        assert(await button(page, 'Install Local tones').isDisabled())
+        const fixed = local('Local tones', '^1')
+        writeFileSync(join(path, 'manifest.json'), fixed['manifest.json'])
+        await click(page, 'Choose folder')
+        await click(page, 'Install Local tones')
+        await click(page, 'Enable Local tones')
+        await running(page)
+        await click(page, 'Play tones')
+        await expectChannels(page, 130, 137)
+        await page.getByText('Manage installation').click()
+        await click(page, 'Uninstall Local tones')
+        await click(page, 'Remove plugin')
+        await button(page, 'Install Binaurals').waitFor()
+        await silent(page)
+      })
+      const bad = local('Local tones', '^1')
+      bad['renderer.mjs'] = Buffer.from(
+        "export async function activate(api){await api.audio.open();throw Error('Broken renderer fixture')}",
+      )
+      writeFileSync(join(profile, 'bad.zip'), zipSync(bad))
+      await launch(
+        'zip',
+        { plugin: 'bad.zip', replies: [{ chunks: ['Still here.'] }] },
+        async (page) => {
+          await ready(page)
+          await click(page, 'Plugins')
+          await click(page, 'Choose ZIP')
+          await click(page, 'Install Local tones')
+          await click(page, 'Enable Local tones')
+          await page.getByRole('alert').filter({ hasText: 'Broken renderer fixture' }).waitFor()
+          await silent(page)
+          await close(page)
+          await send(page, 'Core still available')
+          await expectMessage(page, 'Still here.')
+        },
+      )
+    },
     async recovery({ launch, profile }) {
       await launch('crash', {}, async (page, app, path) => {
         await ready(page)
@@ -140,6 +194,9 @@ export function pluginChecks({ ready, send, expectMessage, button, shot }) {
           await click(page, 'Prompts')
           await click(page, 'Blocks')
           await page.getByLabel('Character instructions').fill('Stereo {{binaural.status}}')
+          await click(page, 'Tools')
+          await page.getByLabel('stop_binaural', { exact: true }).uncheck({ force: true })
+          await page.getByLabel('Instructions for play_binaural').fill('Play only on request.')
           await click(page, 'Save prompts')
           await page.getByRole('dialog').waitFor({ state: 'hidden' })
           await send(page, 'Play the signal')
@@ -156,6 +213,11 @@ export function pluginChecks({ ready, send, expectMessage, button, shot }) {
           const s = await state(page)
           assert.equal(s.status.outcomes[0].status, 'complete')
           assert.deepEqual(s.status.active.toolCalls[0].args, action.args)
+          assert(!s.offered[0].some((t) => t.name === 'stop_binaural'))
+          assert.equal(
+            s.offered[0].find((t) => t.name === 'play_binaural').description,
+            'Play only on request.',
+          )
           assert(s.requests[0].some((m) => m.content === 'Stereo off'))
           const preview = await page.evaluate(() => window.presence.preview())
           assert.match(preview[0].content, /Stereo playing .*183\.0 Hz .*189\.5 Hz/)
@@ -170,6 +232,12 @@ export function pluginChecks({ ready, send, expectMessage, button, shot }) {
           await silent(page)
           await close(page)
           assert(await button(page, 'Replay play_binaural').isDisabled())
+          await click(page, 'Prompts')
+          await click(page, 'Tools')
+          const missing = page.getByLabel('stop_binaural', { exact: true })
+          assert(await missing.isDisabled())
+          assert(!(await missing.isChecked()))
+          await close(page)
           assert.equal(
             (await page.evaluate(() => window.presence.preview()))[0].content,
             'Stereo {{binaural.status}}',
@@ -213,6 +281,16 @@ export function pluginChecks({ ready, send, expectMessage, button, shot }) {
         await click(page, 'Choose ZIP')
         await install(page)
         assert.equal((await state(page)).status.plugins.installed[0].settings.preset, 'theta')
+        await close(page)
+        await click(page, 'Prompts')
+        await click(page, 'Tools')
+        const restored = page.getByLabel('stop_binaural', { exact: true })
+        assert(await restored.isEnabled())
+        assert(!(await restored.isChecked()))
+        assert.equal(
+          await page.getByLabel('Instructions for play_binaural').inputValue(),
+          'Play only on request.',
+        )
       })
     },
   }

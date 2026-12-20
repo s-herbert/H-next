@@ -33,7 +33,7 @@ export class Models implements Model {
     const key = this.secret(`profile.${p.id}`)
     if (
       !key &&
-      (p.protocol !== 'openai' ||
+      (!['openai', 'responses'].includes(p.protocol) ||
         !['localhost', '127.0.0.1', '[::1]'].includes(new URL(p.baseUrl).hostname))
     )
       throw Error('Add an API key for ' + p.name + ' in Settings')

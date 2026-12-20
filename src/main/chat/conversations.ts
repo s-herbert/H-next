@@ -259,6 +259,11 @@ export class Conversations extends Repository {
     this.db.transaction(() => {
       this.insertConversation(info)
       this.db.run(
+        'INSERT INTO story_prompts(conversation,selected,local) SELECT ?,selected,local FROM story_prompts WHERE conversation=?',
+        info.id,
+        link.origin,
+      )
+      this.db.run(
         'INSERT INTO sidequests(id,origin,anchor,name) VALUES(?,?,?,?)',
         link.id,
         link.origin,

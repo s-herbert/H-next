@@ -189,3 +189,30 @@ it('never echoes an upstream error body or follows redirects with a key', async 
     collect(model.stream(request('openai'), new AbortController().signal)),
   ).rejects.toThrow('HTTP 401. Check access and API key.')
 })
+
+it('finishes all OpenAI tool results before attaching captured frames to the next user message', () => {
+  const r = request('openai')
+  const [first, second] = r.messages[2].toolCalls!
+  second.round = first.round
+  r.messages[3].image = { id: 'frame', name: 'frame.jpg', mime: 'image/jpeg' }
+  const body = encode(r, '', (image) => image.id).body
+  if (!('messages' in body)) throw Error('Expected OpenAI messages')
+  const messages = body.messages as { role: string; content: unknown }[]
+  expect(messages.map((m) => m.role)).toEqual([
+    'system',
+    'user',
+    'assistant',
+    'tool',
+    'tool',
+    'user',
+    'assistant',
+  ])
+  expect(messages.slice(3, 5)).toEqual([
+    { role: 'tool', tool_call_id: 'a', content: 'one' },
+    { role: 'tool', tool_call_id: 'b', content: 'two' },
+  ])
+  expect(messages[5].content).toContainEqual({
+    type: 'image_url',
+    image_url: { url: 'data:image/jpeg;base64,frame' },
+  })
+})

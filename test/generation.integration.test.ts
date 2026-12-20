@@ -85,3 +85,34 @@ it('binds credentials to endpoint and protocol, removes stale secrets and never 
     changed.profiles[2].baseUrl = 'http://example.test'
     expect(() => p.save(changed)).toThrow('HTTPS')
   }))
+
+it('keeps the original request through tool continuations even with a one-message window', () =>
+  onDisk(async (disk) => {
+    const s = setup(disk)
+    for (const p of s.settings.profiles) p.contextMessages = 1
+    const call = { name: 'echo', id: 'c', args: { label: 'heard' } }
+    s.model.scripts.push(
+      { chunks: [], toolCalls: [call] },
+      { chunks: ['Ready.'] },
+      { chunks: ['Another.'] },
+      { chunks: [], toolCalls: [call] },
+      { chunks: ['Answered.'] },
+    )
+    await s.turns.run({ type: 'continue' })
+    const cue = { role: 'user', content: 'Continue the scene from here.' }
+    expect(s.model.requests[0]).toEqual([cue])
+    expect(s.model.requests[1]).toMatchObject([
+      cue,
+      { role: 'assistant', toolCalls: [call] },
+      { content: 'heard' },
+    ])
+    await s.turns.run({ type: 'retry', id: s.active().id })
+    expect(s.model.requests[2]).toEqual([cue])
+    await s.turns.run({ type: 'send', text: 'answer this' })
+    expect(s.model.requests.at(-1)?.map((m) => m.content)).toEqual(['answer this', '', 'heard'])
+    expect(disk.chat.history().map((m) => m.content)).toEqual([
+      'Another.',
+      'answer this',
+      'Answered.',
+    ])
+  }))

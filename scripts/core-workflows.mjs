@@ -30,6 +30,150 @@ export function checks({ ready, send, expectMessage, shot, button }) {
   const close = (page) => click(page, 'Close panel')
   const panel = (page, name) => page.getByRole('dialog', { name, exact: true })
   return {
+    async offline({ launch }) {
+      await launch('offline', { demo: true }, async (page, app, path) => {
+        await ready(page)
+        await click(page, 'Begin')
+        await expectMessage(
+          page,
+          '“Wait. Do you hear that?”\n\n*Mara turns the dial a fraction. Beneath the static, three notes repeat.*',
+        )
+        await click(page, 'Scene and captions')
+        await page.getByLabel('Animate the scene', { exact: true }).uncheck({ force: true })
+        await click(page, 'Save settings')
+        await page.getByRole('dialog').waitFor({ state: 'hidden' })
+        await send(page, 'Where?')
+        await expectMessage(
+          page,
+          '*She traces a small arc across the glass.* “There, just above the water. It only lights up when we go quiet.”',
+        )
+        const scene = await page.evaluate(async () => {
+          const next = () => new Promise((resolve) => requestAnimationFrame(resolve))
+          await next()
+          const before = window.__hn.scene.frames
+          for (let i = 0; i < 14; i++) await next()
+          return { before, ...window.__hn.scene }
+        })
+        assert.equal(scene.webgl, true)
+        assert.equal(scene.layers, 2)
+        assert.equal(scene.frames, scene.before, 'Still scenes must settle')
+        await shot(page, path('still.png'))
+      })
+    },
+    async reload({ launch }) {
+      const partial = 'One moment, please.'
+      await launch(
+        'reload',
+        {
+          audioMs: 12000,
+          replies: [
+            {
+              chunks: [partial],
+              toolCalls: [{ id: 'quest-call', name: 'start_sidequest', args: { name: 'Detour' } }],
+            },
+            { chunks: ['Back again.'] },
+          ],
+        },
+        async (page) => {
+          await ready(page)
+          await click(page, 'Settings')
+          await page.getByLabel('Active provider').selectOption('openai')
+          await click(page, 'Voice')
+          await page.getByLabel('Read replies aloud').check({ force: true })
+          await click(page, 'Save settings')
+          await page.getByRole('dialog').waitFor({ state: 'hidden' })
+          await send(page, 'Read slowly')
+          await page.waitForFunction(
+            () => window.__hn.live?.phase === 'listening' && !!window.__hn.cue,
+          )
+          await page.reload()
+          await ready(page)
+          const after = await page.evaluate(() => window.presence.read())
+          assert.equal(after.busy, false, 'generation still busy after renderer restart')
+          assert.equal(after.playback.phase, 'idle')
+          assert.equal(after.active.content, partial)
+          assert.equal(after.active.status, 'cancelled')
+          assert.equal(after.outcomes[0].status, 'skipped')
+          assert.equal(after.sidequest, undefined)
+          await send(page, 'Recover')
+          await page.waitForFunction(() => !!window.__hn.cue)
+          await click(page, 'Stop playback')
+          await expectMessage(page, 'Back again.')
+        },
+      )
+    },
+    async interrupted({ launch }) {
+      const partial = 'The sky was beginning to'
+      await launch(
+        'rejection',
+        { replies: [{ chunks: ['The sky ', 'was beginning to'], error: 'Signal lost' }] },
+        async (page, app, path) => {
+          await ready(page)
+          const picker = page.locator('.composer input[type=file]')
+          const composer = page.getByLabel('Message', { exact: true })
+          await picker.setInputFiles({
+            name: 'empty.png',
+            mimeType: 'image/png',
+            buffer: Buffer.from('invalid'),
+          })
+          await send(page, 'What can you see?')
+          await page
+            .getByText(/Choose a PNG, JPEG or WebP/)
+            .first()
+            .waitFor()
+          assert.equal(await composer.inputValue(), 'What can you see?')
+          assert.equal((await page.evaluate(() => window.presence.read())).count, 0)
+          await click(page, 'Remove image')
+          const data = await page.evaluate(() => {
+            const canvas = document.createElement('canvas')
+            canvas.width = canvas.height = 64
+            const context = canvas.getContext('2d')
+            context.fillStyle = '#8769ff'
+            context.fillRect(0, 0, 64, 64)
+            return canvas.toDataURL('image/png')
+          })
+          await picker.setInputFiles({
+            name: 'sample.png',
+            mimeType: 'image/png',
+            buffer: Buffer.from(data.split(',')[1], 'base64'),
+          })
+          await click(page, 'Send')
+          await expectMessage(page, partial)
+          const status = await page.evaluate(() => window.presence.read())
+          assert.equal(status.active.status, 'failed')
+          assert.equal(status.active.error, 'Signal lost')
+          assert.equal(status.parent.image.mime, 'image/png')
+          assert.equal(await composer.inputValue(), '')
+          await page.getByRole('img', { name: 'Message attachment' }).evaluate((i) => i.decode())
+          await shot(page, path('partial.png'))
+        },
+      )
+      await launch(
+        'recover',
+        {
+          replies: [
+            { chunks: ['A word', ' and another', ' and another'], delayMs: 450 },
+            { chunks: ['The sky is clear.'] },
+          ],
+        },
+        async (page) => {
+          await ready(page)
+          await expectMessage(page, partial)
+          await click(page, 'Retry')
+          await page.waitForFunction(() => window.__hn.live?.text === 'A word')
+          await click(page, 'Stop generating')
+          await page.waitForFunction(() => !window.__hn.live && window.__hn.content === 'A word')
+          const cancelled = await page.evaluate(() => window.presence.read())
+          assert.equal(cancelled.active.status, 'cancelled')
+          await click(page, 'Retry')
+          await expectMessage(page, 'The sky is clear.')
+          await click(page, 'Previous alternative')
+          await expectMessage(page, 'A word')
+          await click(page, 'Previous alternative')
+          await expectMessage(page, partial)
+        },
+      )
+    },
     async story({ launch }) {
       await launch(
         'story',
@@ -95,14 +239,48 @@ export function checks({ ready, send, expectMessage, shot, button }) {
         await expectMessage(page, 'Child reply')
       })
     },
+
+    async largeImport({ launch, profile }) {
+      const source = 'stream.jsonl',
+        path = join(profile, source)
+      const text = '{"mes":"The observatory waits for a distant transmission.","name":"Star"}\n'
+      writeFileSync(path, text.repeat(35000))
+      await launch('cancel', { source }, async (page) => {
+        await ready(page)
+        await click(page, 'Conversations')
+        const before = await page.evaluate(() => window.presence.read())
+        await click(page, 'Import JSONL')
+        await button(page, 'Cancel import').filter({ hasText: /[1-9]/ }).waitFor()
+        const snapshot = await page.evaluate(() => window.presence.read())
+        assert.equal(snapshot.busy, true, 'main process responded during import')
+        assert.equal(snapshot.conversation.id, before.conversation.id)
+        await click(page, 'Cancel import')
+        await page.getByText('Import cancelled', { exact: true }).waitFor()
+        const after = await page.evaluate(() => window.presence.list(0))
+        assert.deepEqual(
+          after.map((c) => c.id),
+          [before.conversation.id],
+        )
+        assert.deepEqual(await page.evaluate(() => window.presence.search('transmission')), [])
+        writeFileSync(path, text.repeat(11999) + '{"name":"Star","mes":"Last transmission."}')
+        await click(page, 'Import JSONL')
+        await expectMessage(page, 'Last transmission.')
+        const chat = await page.evaluate(() => window.presence.read())
+        assert.equal(chat.count, 12000)
+        assert.equal(
+          (await page.evaluate(() => window.presence.search('Last transmission.'))).length,
+          1,
+        )
+      })
+    },
     async interchange({ launch, profile }) {
       const source = 'Arrival.jsonl',
         destination = 'Transfer.jsonl'
       const messages = [
-        { user_name: 'Rae', character_name: 'Mara', chat_metadata: {} },
+        { user_name: 'unused', character_name: 'unused', chat_metadata: {} },
         { name: 'Rae', is_user: true, mes: ' Hello\nthere  ', send_date: 20 },
         {
-          name: 'Mara',
+          name: 'Sol',
           is_user: false,
           mes: 'Second reply',
           send_date: 27,
@@ -111,26 +289,48 @@ export function checks({ ready, send, expectMessage, shot, button }) {
         },
       ]
       writeFileSync(join(profile, source), messages.map((row) => JSON.stringify(row)).join('\n'))
-      await launch('transfer', { source, destination }, async (page) => {
-        await ready(page)
-        await click(page, 'Conversations')
-        await click(page, 'Import JSONL')
-        await expectMessage(page, 'Second reply')
-        await click(page, 'Previous alternative')
-        await expectMessage(page, 'First reply')
-        await click(page, 'Conversations')
-        await click(page, 'Export JSONL')
-        await page.getByText(/Exported 2 messages/).waitFor()
-        const out = readFileSync(join(profile, destination), 'utf8')
-          .trim()
-          .split('\n')
-          .map((s) => JSON.parse(s))
-        assert.equal(out[1].mes, messages[1].mes)
-        assert.equal(out[1].send_date, 20)
-        assert.equal(out[2].mes, 'First reply')
-        assert.equal(out[2].swipe_id, 0)
-        assert.deepEqual(out[2].swipes, messages[2].swipes)
-      })
+      await launch(
+        'transfer',
+        { source, destination, replies: [{ chunks: ['Reply from Sol'] }] },
+        async (page) => {
+          await ready(page)
+          await click(page, 'Conversations')
+          await click(page, 'Import JSONL')
+          await expectMessage(page, 'Second reply')
+          await click(page, 'Previous alternative')
+          await expectMessage(page, 'First reply')
+          await click(page, 'Conversations')
+          await click(page, 'Export JSONL')
+          await page.getByText(/Exported 2 messages/).waitFor()
+          const out = readFileSync(join(profile, destination), 'utf8')
+            .trim()
+            .split('\n')
+            .map((s) => JSON.parse(s))
+          assert.equal(out[0].user_name, 'Rae')
+          assert.equal(out[0].character_name, 'Sol')
+          assert.equal(out[1].mes, messages[1].mes)
+          assert.equal(out[1].send_date, 20)
+          assert.equal(out[2].mes, 'First reply')
+          assert.equal(out[2].swipe_id, 0)
+          assert.deepEqual(out[2].swipes, messages[2].swipes)
+          await close(page)
+          await send(page, 'Hello {{char}}')
+          await expectMessage(page, 'Reply from Sol')
+          const { requests, status } = await page.evaluate(() => window.presence.diagnostics())
+          assert.equal(status.active.speaker, 'Sol')
+          assert.equal(status.parent.speaker, 'Rae')
+          assert.match(requests[0][0].content, /as Sol with Rae/)
+          assert(!JSON.stringify(requests).includes('observatory'))
+          await click(page, 'Conversations')
+          await page.getByText('New conversation', { exact: true }).first().click()
+          await page.getByRole('heading', { name: 'The observatory' }).waitFor()
+          await click(page, 'Conversations')
+          await page.getByText('Arrival', { exact: true }).click()
+          await expectMessage(page, 'Reply from Sol')
+          await click(page, 'Prompts')
+          assert.equal(await page.getByLabel('Character', { exact: true }).inputValue(), 'Sol')
+        },
+      )
     },
     async speech({ launch }) {
       const text = 'A distant chime moves through the trees'
@@ -171,9 +371,10 @@ export function checks({ ready, send, expectMessage, shot, button }) {
         await click(page, 'Media player')
         await click(page, 'Add files')
         await button(page, 'Pause').waitFor()
-        await page.waitForFunction(
-          async () => (await window.presence.media()).audio.progress.time > 0.25,
-        )
+        await page.waitForFunction(() => {
+          const a = window.__hn.decks().audio
+          return a.output === 'running' && a.energy > 0 && a.time > 0.25
+        })
         await shot(page, path('playlist.png'))
         await click(page, 'Next')
         await page.getByRole('heading', { name: 'Midnight.wav' }).waitFor()
@@ -184,6 +385,10 @@ export function checks({ ready, send, expectMessage, shot, button }) {
         await close(page)
         await click(page, 'Media player')
         await click(page, 'Close audio')
+        await page.waitForFunction(() => {
+          const a = window.__hn.decks().audio
+          return a.output === 'suspended' && !a.buffered
+        })
         await close(page)
         const clip = join(profile, 'Aurora.webm')
         await makeClip(page, clip)
@@ -205,7 +410,14 @@ export function checks({ ready, send, expectMessage, shot, button }) {
           await click(page, 'Close video')
           await page.waitForFunction(() => !window.__hn.scene.video)
           await close(page)
-          const media = await readMedia(client)
+          await page.waitForFunction(() => {
+            const v = window.__hn.decks().video
+            return v.output === 'suspended' && !v.buffered
+          })
+          const media = {
+            ...(await readMedia(client)),
+            audio: await page.evaluate(() => window.__hn.decks()),
+          }
           assert.ok(media.videos.every((v) => !v.playing && !v.hasSource && v.readyState === 0))
           samples.push(media)
         }

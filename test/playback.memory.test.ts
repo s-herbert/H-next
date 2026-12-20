@@ -134,3 +134,67 @@ it('a reloaded owner cannot receive a stale action scheduled behind speech', () 
     expect(s.chat.tree.children(s.active().id).map((r) => r.status)).toEqual(['skipped', 'skipped'])
     await s.close()
   }))
+
+it.each(['clear', 'remove'])(
+  'can %s later sentences without stopping the current one or firing its tools',
+  async (operation) => {
+    const spoken: string[] = [],
+      acks: (() => void)[] = []
+    const lane = new Lane({
+      prepare: ready,
+      play: ({ text }) =>
+        new Promise((resolve) => {
+          spoken.push(text)
+          acks.push(resolve)
+        }),
+    })
+    const batch = lane.batch('answer', defaults.speech)
+    batch.feed('First. Second. Third. ')
+    await tick()
+    expect(lane.state.queue.map((c) => c.text)).toEqual(['Second.', 'Third.'])
+    if (operation === 'clear') lane.clear()
+    else lane.remove(lane.state.queue[0].id)
+    expect(lane.state.current?.text).toEqual('First.')
+    expect(lane.state.queue.map((c) => c.text)).toEqual(operation === 'clear' ? [] : ['Third.'])
+    batch.feed('Last.')
+    const result = batch.finish()
+    acks.shift()!()
+    await tick()
+    while (acks.length) {
+      acks.shift()!()
+      await tick()
+    }
+    expect(await result).toBe('cancelled')
+    expect(spoken).toEqual(operation === 'clear' ? ['First.'] : ['First.', 'Third.', 'Last.'])
+    expect(lane.state.phase).toBe('idle')
+  },
+)
+it('bounds queue snapshots during a burst and aborts a removed prefetch', async () => {
+  const signals = new Map<string, AbortSignal>()
+  const notifications: number[] = []
+  const lane = new Lane(
+    {
+      prepare: async (text, settings, signal) => {
+        signals.set(text, signal)
+        return ready(text, settings, signal)
+      },
+      play: blocked,
+    },
+    (state) => notifications.push(state.queue.length),
+  )
+  const batch = lane.batch('burst', defaults.speech)
+  batch.feed(Array.from({ length: 1500 }, (_, i) => i + '. ').join(''))
+  const result = batch.finish()
+  await tick()
+  const removed = lane.state.queue[0]
+  lane.remove(removed.id)
+  await tick()
+  expect(signals.get(removed.text)?.aborted).toBe(true)
+  expect(lane.state.current?.text).toEqual('0.')
+  expect(Math.max(...notifications)).toBeLessThanOrEqual(120)
+  expect(notifications.length).toBeLessThan(12)
+  lane.stop()
+  await tick()
+  expect(await result).toBe('cancelled')
+  expect(lane.state.phase).toBe('idle')
+})

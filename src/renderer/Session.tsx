@@ -47,6 +47,7 @@ export type Modal = {
 }
 function useController(initial: Snapshot) {
   const [state, setState] = useState(initial)
+  const [importing, setImporting] = useState<number>()
   const [playback, setPlayback] = useState(initial.playback)
   const [pane, setPane] = useState<Pane>()
   const [modal, ask] = useState<Modal>()
@@ -71,6 +72,7 @@ function useController(initial: Snapshot) {
   )
   const narrator = useMemo(() => new Narrator(setCue), [])
   const version = useRef(0)
+  const accepted = useRef<(() => void) | undefined>(undefined)
   const refresh = useCallback(async () => {
     const stamp = ++version.current
     const fresh = await window.presence.read()
@@ -89,6 +91,8 @@ function useController(initial: Snapshot) {
     const update = (e: AppEvent) => {
       switch (e.kind) {
         case 'started':
+          accepted.current?.()
+          accepted.current = undefined
           setLive({ id: e.messageId, text: '', thinking: '', phase: 'generating' })
           break
         case 'phase':
@@ -114,6 +118,9 @@ function useController(initial: Snapshot) {
           break
         case 'notice':
           notify(e.text)
+          break
+        case 'importing':
+          setImporting(e.count)
           break
         case 'refresh':
           void refresh()
@@ -154,7 +161,11 @@ function useController(initial: Snapshot) {
     }
   }, [decks, narrator, notify, refresh])
   const act = useCallback(
-    async (input: Action, movement: Move = 'newer'): Promise<Result | undefined> => {
+    async (
+      input: Action,
+      movement: Move = 'newer',
+      onStart?: () => void,
+    ): Promise<Result | undefined> => {
       const generate = ['send', 'retry', 'rewrite', 'continue'].includes(input.type)
       const quick = [
         'cancel',
@@ -173,12 +184,17 @@ function useController(initial: Snapshot) {
         setError('')
       }
       if (generate) {
+        accepted.current = onStart
         setPending(true)
         setPane(undefined)
       }
       let result: Result | undefined
       try {
         result = await window.presence.act(input)
+        if (generate) {
+          accepted.current?.()
+          accepted.current = undefined
+        }
         if (result.notice) setNotice(result.notice)
         if (
           [
@@ -204,6 +220,7 @@ function useController(initial: Snapshot) {
       } finally {
         if (!quick) await refresh()
         if (generate) {
+          accepted.current = undefined
           setLive(undefined)
           setPending(false)
         }
@@ -220,7 +237,7 @@ function useController(initial: Snapshot) {
     select(message)
     setPane('actions')
   }, [])
-  const busy = pending || !!live || state.busy
+  const busy = importing !== undefined || pending || !!live || state.busy
   if (__VERIFY__)
     window.__hn = {
       ...window.__hn,
@@ -230,6 +247,7 @@ function useController(initial: Snapshot) {
         error,
         watch,
       })),
+      decks: () => ({ audio: decks.audio.inspect(), video: decks.video.inspect() }),
       active: state.active?.id,
       content: state.active?.content,
       live,
@@ -238,6 +256,7 @@ function useController(initial: Snapshot) {
     }
   return {
     state,
+    importing,
     preview,
     setPreview,
     act,

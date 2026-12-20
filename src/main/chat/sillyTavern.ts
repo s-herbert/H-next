@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { Conversation, Message, Role, Stamp } from '../../shared/chat'
 import { isTurn } from '../../shared/chat'
 import type { Conversations } from './conversations'
+import { assignImport } from './presets'
 import { materialize } from './repository'
 
 type RecordValue = Record<string, unknown>
@@ -19,7 +20,11 @@ function value(data: unknown, fallback: string) {
 const stampOf = (info: unknown, base: Stamp) => (record(info) ? stamp(info.send_date, base) : base)
 
 /** Ignore plugin metadata. Never apply prompt expansion or trim message text here. */
-export function parseJsonl(text: string, title = 'Imported chat') {
+export function translate(
+  lines: Iterable<string>,
+  title: string,
+  insert: (info: Conversation, message: Message) => void,
+) {
   const now = Date.now()
   const info: Conversation = {
     id: randomUUID(),
@@ -29,13 +34,16 @@ export function parseJsonl(text: string, title = 'Imported chat') {
     createdAt: now,
     updatedAt: now,
   }
-  const messages: Message[] = []
-  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/)
+  let user: string | undefined, character: string | undefined, date: Stamp | undefined
+  const participant = (name: unknown) =>
+    typeof name === 'string' && name.trim() && name !== 'unused' ? name : undefined
+  let number = 0,
+    total = 0
   let count = 0,
     header = false,
     corrected = 0
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]
+  for (const line of lines) {
+    const i = number++
     if (!line.trim()) continue
     const problem = (reason: string) => new Error('SillyTavern line ' + (i + 1) + ' — ' + reason)
     let row: unknown
@@ -53,22 +61,25 @@ export function parseJsonl(text: string, title = 'Imported chat') {
         Object.hasOwn(row, key),
       )
     ) {
-      info.user = value(row.user_name, info.user)
-      info.character = value(row.character_name, info.character)
-      info.createdAt = stamp(row.create_date, now)
+      // Current SillyTavern exports can set both names to the literal "unused".
+      user = participant(row.user_name)
+      character = participant(row.character_name)
+      if (row.create_date != null) date = stamp(row.create_date, now)
       header = true
       continue
     }
     if (typeof row.mes !== 'string') throw problem('missing message text')
     const role: Role =
       row.is_system === true ? 'system' : row.is_user === true ? 'user' : 'assistant'
+    if (!count) info.createdAt = date ?? stamp(row.send_date, now)
+    if (role === 'user') user ??= participant(row.name)
+    if (role === 'assistant') character ??= participant(row.name)
+    info.user = user ?? 'You'
+    info.character = character ?? 'Companion'
     const speaker = value(
       row.name,
       role === 'system' ? 'System' : role === 'user' ? info.user : info.character,
     )
-    if (!header && count === 0) info.createdAt = stamp(row.send_date, now)
-    if (!header && role === 'user' && info.user === 'You') info.user = speaker
-    if (!header && role === 'assistant' && info.character === 'Companion') info.character = speaker
     const variants = Array.isArray(row.swipes) && row.swipes.length ? [...row.swipes] : [row.mes]
     const times = Array.isArray(row.swipe_info) ? row.swipe_info : []
     let selected =
@@ -93,18 +104,26 @@ export function parseJsonl(text: string, title = 'Imported chat') {
         parentMessageId,
         stamp: ordinal === selected ? stamp(row.send_date, time) : time,
       })
-      messages.push(m)
+      insert(info, m)
+      total++
       if (ordinal === selected) info.activeId = m.id
     }
     count++
   }
   if (!count) throw Error('No messages in this JSONL file')
-  return { info, messages, report: { count, swipes: messages.length - count, corrected } }
+  return { info, report: { count, swipes: total - count, corrected } }
+}
+export function parseJsonl(text: string, title = 'Imported chat') {
+  const messages: Message[] = []
+  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/)
+  const result = translate(lines, title, (_, m) => messages.push(m))
+  return { ...result, messages }
 }
 
 export function importJsonl(chat: Conversations, text: string, title?: string) {
   const { info, messages, report } = parseJsonl(text, title)
   chat.import(info, messages)
+  assignImport(chat.db, info)
   return report
 }
 

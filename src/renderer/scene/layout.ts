@@ -12,78 +12,121 @@ export type Page = { lines: Line[]; height: number }
 type Layout = { pages: Page[]; lineHeight: number; size: number; max: number }
 export const captionSize = (w: number, h: number, display: Display) =>
   Math.min(display.size, Math.max(19, w * 0.055), h * 0.088)
-export function layout(
+
+type Flow = {
+  pages: Page[]
+  line: Line
+  gap: number
+  emphasis: boolean
+  bold: boolean
+  index: number
+}
+/** Finalized text stays measured while streaming. Preview the unfinished word on a copy
+ * of the open line and page, so appending punctuation can still change its wrapping. */
+export function createLayout(
   ctx: CanvasRenderingContext2D,
-  text: string,
   w: number,
   h: number,
   display: Display,
-): Layout {
+) {
   const max = Math.min(w * 0.76, 1040),
     size = captionSize(w, h, display)
   const lineHeight = size * 1.42
-  const normal = (strong: boolean) =>
+  const font = (strong: boolean) =>
     `${strong ? 750 : display.font === 'serif' ? 500 : display.font === 'candy' ? 540 : 530} ${size}px ${fonts[display.font]},sans-serif`
-  ctx.font = normal(false)
+  const regular = font(false),
+    heavy = font(true)
+  ctx.font = regular
   const space = ctx.measureText(' ').width
-  const pages: Page[] = [{ lines: [], height: 0 }]
-  let page = pages[0]
-  let line: Line = { words: [], width: 0, space, top: 0 }
-  let gap = 0
-  function push() {
-    if (!line.words.length) return
-    if (page.lines.length && page.height + lineHeight + gap > h * 0.455) {
+  const line = (): Line => ({ words: [], width: 0, space, top: 0 })
+  const blank = (): Flow => ({
+    pages: [{ lines: [], height: 0 }],
+    line: line(),
+    gap: 0,
+    bold: false,
+    emphasis: false,
+    index: 0,
+  })
+  function push(s: Flow) {
+    if (!s.line.words.length) return
+    let page = s.pages.at(-1)!
+    if (page.lines.length && page.height + lineHeight + s.gap > h * 0.455) {
       page = { lines: [], height: 0 }
-      pages.push(page)
-      gap = 0
+      s.pages.push(page)
+      s.gap = 0
     }
-    line.top = page.height + gap
-    page.lines.push(line)
-    page.height = line.top + lineHeight
-    line = { words: [], width: 0, space, top: 0 }
-    gap = 0
+    s.line.top = page.height + s.gap
+    page.lines.push(s.line)
+    page.height = s.line.top + lineHeight
+    s.line = line()
+    s.gap = 0
   }
-  function add(word: Word) {
-    if (line.width + space + word.width > max) push()
-    line.width += word.width + (line.words.length ? space : 0)
-    line.words.push(word)
+  function add(s: Flow, word: Word) {
+    if (s.line.width + space + word.width > max) push(s)
+    s.line.width += word.width + (s.line.words.length ? space : 0)
+    s.line.words.push(word)
   }
-  let emphasis = false,
-    bold = false,
-    index = 0
-  for (const chunk of text.match(/\r?\n|[^\s]+/gu) ?? []) {
+  const segmenter = new Intl.Segmenter()
+  function consume(s: Flow, chunk: string) {
     if (chunk.includes('\n')) {
-      push()
-      gap = Math.min(lineHeight * 0.65, gap + lineHeight * 0.32)
-      continue
+      push(s)
+      s.gap = Math.min(lineHeight * 0.65, s.gap + lineHeight * 0.32)
+      return
     }
     const token = chunk.replace(/\*{1,2}/g, '')
-    const accent = emphasis || (chunk.startsWith('*') && !chunk.startsWith('**'))
-    const style = normal(bold || chunk.startsWith('**'))
-    if ((chunk.match(/\*\*/g)?.length ?? 0) % 2) bold = !bold
-    if ((chunk.replaceAll('**', '').match(/\*/g)?.length ?? 0) % 2) emphasis = !emphasis
-    if (!token) continue
+    const emphasis = s.emphasis || (chunk.startsWith('*') && !chunk.startsWith('**'))
+    const style = s.bold || chunk.startsWith('**') ? heavy : regular
+    if ((chunk.match(/\*\*/g)?.length ?? 0) % 2) s.bold = !s.bold
+    if ((chunk.replaceAll('**', '').match(/\*/g)?.length ?? 0) % 2) s.emphasis = !s.emphasis
+    if (!token) return
+    const index = s.index++
     ctx.font = style
     const measure = (word: string) => ctx.measureText(word).width
     const width = measure(token)
-    if (width <= max) add({ text: token, width, index, style, emphasis: accent })
+    if (width <= max) add(s, { text: token, width, index, style, emphasis })
     else {
       let part = ''
-      for (const letter of new Intl.Segmenter().segment(token)) {
-        if (part && measure(part + letter.segment) > max) {
-          add({ text: part, width: measure(part), index, style, emphasis: accent })
+      for (const { segment } of segmenter.segment(token)) {
+        if (part && measure(part + segment) > max) {
+          add(s, { text: part, width: measure(part), index, style, emphasis })
           part = ''
         }
-        part += letter.segment
+        part += segment
       }
-      if (part) add({ text: part, width: measure(part), index, style, emphasis: accent })
+      if (part) add(s, { text: part, width: measure(part), index, style, emphasis })
     }
-    index++
   }
-  push()
-  return { pages, lineHeight, size, max }
+  let flow = blank(),
+    committed = 0,
+    previous = '',
+    cached: Layout | undefined
+  return (text: string): Layout => {
+    if (cached && text === previous) return cached
+    if (!text.startsWith(previous)) {
+      flow = blank()
+      committed = 0
+    }
+    const tail = text.slice(committed)
+    let until = tail.length,
+      pending = ''
+    for (const m of tail.matchAll(/\r?\n|\S+/gu)) {
+      if (m.index + m[0].length === tail.length && !m[0].endsWith('\n')) {
+        pending = m[0]
+        until = m.index
+      } else consume(flow, m[0])
+    }
+    committed += until
+    previous = text
+    const pages = flow.pages.slice(),
+      page = pages.at(-1)!
+    pages[pages.length - 1] = { ...page, lines: page.lines.slice() }
+    const preview = { ...flow, pages, line: { ...flow.line, words: flow.line.words.slice() } }
+    if (pending) consume(preview, pending)
+    push(preview)
+    cached = { pages, lineHeight, size, max }
+    return cached
+  }
 }
-
 export function paint(
   ctx: CanvasRenderingContext2D,
   display: Display,

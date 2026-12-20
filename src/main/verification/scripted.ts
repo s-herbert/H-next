@@ -10,12 +10,14 @@ export type Script = {
 }
 export class Scripted implements Model {
   requests: PromptMessage[][] = []
+  offered: Request['tools'][] = []
   constructor(
     readonly scripts: Script[] = [],
     private readonly abort = () => {},
   ) {}
   async *stream(request: Request, signal: AbortSignal) {
     this.requests.push(structuredClone(request.messages))
+    this.offered.push(structuredClone(request.tools))
     const script = this.scripts.shift()
     if (!script) throw Error('Unexpected model request')
     for (const content of script.chunks) {

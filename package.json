@@ -30,7 +30,8 @@
     "plugin:build": "tsc -p plugins/binaurals && node scripts/plugins.mjs",
     "test:plugins": "pnpm plugin:check && pnpm test --testPathPatterns=plugin",
     "plugin:check": "pnpm plugin:build && node --test plugins/binaurals/contract.test.mjs",
-    "test:packaged": "pnpm build:e2e && electron-builder --dir --config scripts/packaged.yml && node scripts/check-package.mjs"
+    "test:packaged": "pnpm build:e2e && electron-builder --dir --config scripts/packaged.yml && node scripts/check-package.mjs",
+    "test:dev": "pnpm build:e2e && node scripts/check-dev.mjs"
   },
   "devDependencies": {
     "@fontsource-variable/dynapuff": "5.3.1",

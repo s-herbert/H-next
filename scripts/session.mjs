@@ -29,7 +29,12 @@ export async function session(scenario, workflow) {
   const profile = realpathSync(mkdtempSync(join(tmpdir(), 'hn-check-')))
   writeFileSync(join(profile, 'seed'), seed)
   const rerun =
-    'HN_SEED=' + seed + ' pnpm ' + (packaged ? 'test:packaged' : 'test:e2e') + ' ' + scenario
+    'HN_SEED=' +
+    seed +
+    ' pnpm ' +
+    (packaged ? 'test:packaged' : process.env.HN_DEV_URL ? 'test:dev' : 'test:e2e') +
+    ' ' +
+    scenario
   console.log('Evidence', dir)
   const env = Object.fromEntries(
     [
@@ -70,6 +75,7 @@ export async function session(scenario, workflow) {
           HN_PROFILE: profile,
           HN_SEED: seed,
           HN_FIXTURE: JSON.stringify(fixture),
+          ...(process.env.HN_DEV_URL ? { HN_DEV_URL: process.env.HN_DEV_URL } : {}),
         },
       })
       app.on('console', (msg) => logs.push('main ' + msg.text()))

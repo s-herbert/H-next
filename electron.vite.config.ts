@@ -16,6 +16,7 @@ export default defineConfig(({ mode }) => {
           input: {
             index: resolve('src/main/index.ts'),
             'plugin-host': resolve('src/main/plugins/host.ts'),
+            'import-worker': resolve('src/main/chat/importWorker.ts'),
           },
         },
       },
@@ -27,6 +28,22 @@ export default defineConfig(({ mode }) => {
         rollupOptions: { output: { format: 'cjs', entryFileNames: '[name].cjs' } },
       },
     },
-    renderer: { define, plugins: [react()], build: { outDir: destination + '/renderer' } },
+    renderer: {
+      define,
+      plugins: [
+        react(),
+        {
+          name: 'local-refresh',
+          apply: 'serve',
+          transformIndexHtml(html: string) {
+            return html.replace(
+              "connect-src 'self';",
+              "connect-src 'self' ws://localhost:* ws://127.0.0.1:*;",
+            )
+          },
+        },
+      ],
+      build: { outDir: destination + '/renderer' },
+    },
   }
 })

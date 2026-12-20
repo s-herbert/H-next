@@ -92,3 +92,21 @@ it('accepts a headerless file and prefers edited visible text', () => {
   expect(parsed.report.corrected).toBe(1)
   expect(parsed.messages.map((m) => m.content)).toEqual(['edit', 'alt'])
 })
+
+it.each([
+  { chat_metadata: {}, user_name: 'unused', character_name: 'unused' },
+  { chat_metadata: {} },
+  { user_name: '', character_name: '' },
+])('infers both participants once when a modern header has placeholders %o', (header) => {
+  const rows = [
+    header,
+    { name: 'Narrator', mes: 'Along the river.', is_system: true, send_date: 4141 },
+    { name: 'Mira', mes: 'Good morning.' },
+    { name: 'You', is_user: true, mes: 'Hello!' },
+    { name: 'Bert', mes: 'Hi.' },
+    { name: 'Ali', is_user: true, mes: 'You too.' },
+  ]
+  const { info, messages } = parseJsonl(rows.map((r) => JSON.stringify(r)).join('\n'))
+  expect(info).toMatchObject({ user: 'You', character: 'Mira', createdAt: 4141 })
+  expect(messages.map((m) => m.speaker)).toEqual(['Narrator', 'Mira', 'You', 'Bert', 'Ali'])
+})

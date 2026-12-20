@@ -1,9 +1,9 @@
-import { presetOf, profileOf, type Settings } from '../../shared/settings'
+import { actionKey, presetOf, profileOf, type Settings } from '../../shared/settings'
 import type { Call, MediaRef, Message, Usage } from '../../shared/chat'
 import type { Conversations } from '../chat/conversations'
 import type { Lane } from '../playback/lane'
-import { expand, prompt, PrefixGuard, variables, type Variables } from './prompt'
-import type { GenerationEvent, Model, Outcome, Tool } from './types'
+import { expand, historyMessages, prompt, PrefixGuard, variables, type Variables } from './prompt'
+import type { Continuation, GenerationEvent, Model, Outcome, Tool } from './types'
 import { ToolBox, abortable, skipped } from './tools'
 
 export type Intent =
@@ -80,11 +80,17 @@ export class Turns {
     const { chat, event, lane, tools, model } = this.services
     const settings = this.services.settings()
     const profile = profileOf(settings)
-    const vars = variables(settings, {
+    const overrides = new Map(presetOf(settings).overrides?.map((rule) => [actionKey(rule), rule]))
+    const initial = {
       lastMessage: chat.active?.content ?? '',
       sidequest: chat.sidequest?.name ?? '',
-      ...(await abortable(this.services.variables?.() ?? Promise.resolve({}), signal)),
-    })
+    }
+    const resolveVariables = async () =>
+      variables(settings, {
+        ...initial,
+        ...(await abortable(this.services.variables?.() ?? Promise.resolve({}), signal)),
+      })
+    const vars = await resolveVariables()
     signal.throwIfAborted()
     const message = this.begin(intent, settings, vars)
     const messageId = message.id
@@ -99,23 +105,37 @@ export class Turns {
       event({ kind: 'started', messageId })
       const branch = chat.context(message.parentMessageId ?? null)
       const results: Message[] = []
+      const continuations: Continuation[] = []
       const existingIds = new Set<string>()
       for (let round = 0; round < maxRounds; round++) {
         signal.throwIfAborted()
         event({ kind: 'phase', phase: 'generating', messageId })
-        const available = profile.tools ? tools.entries() : []
+        const context = round ? await resolveVariables() : vars
+        const available = profile.tools
+          ? tools.entries().filter((t) => overrides.get(actionKey(t))?.enabled !== false)
+          : []
         const expected = new Map(available.map((t) => [t.name, t]))
-        const history = round ? [...branch, message, ...results] : branch
-        const messages = prompt(settings, history, vars)
-        if (!round && intent.type === 'continue')
+        // The window limits earlier messages. Keep the request and its complete
+        // tool transcript together, even for a continuation on an empty story.
+        const messages = prompt(settings, branch, context)
+        if (
+          intent.type === 'continue' ||
+          (intent.type === 'retry' &&
+            branch.findLast((m) => !m.hidden && !m.type && m.role !== 'tool')?.role !== 'user')
+        )
           messages.push({ role: 'user', content: 'Continue the scene from here.' })
+        if (round) {
+          const transcript = historyMessages([message, ...results], 1)
+          if (continuations.length && transcript[0]) transcript[0].continuations = continuations
+          messages.push(...transcript)
+        }
         const request = {
           messages,
           profile,
-          tools: available.map(({ name, description, parameters }) => ({
-            name,
-            description,
-            parameters,
+          tools: available.map((t) => ({
+            name: t.name,
+            description: overrides.get(actionKey(t))?.description?.trim() || t.description,
+            parameters: t.parameters,
           })),
         }
         const guard = new PrefixGuard(settings.rejectionPrefixes)
@@ -138,6 +158,7 @@ export class Turns {
         }
         for await (const part of model.stream(request, signal)) {
           signal.throwIfAborted()
+          if (part.continuation) continuations[round] = part.continuation
           if (part.usage) usage = addUsage(priorUsage, part.usage)
           if (part.thinking) {
             thinking += part.thinking

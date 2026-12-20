@@ -62,7 +62,7 @@ function Paging({
   ) : null
 }
 export function Chats() {
-  const { state, act, setPane, ask, notify } = useApp()
+  const { state, act, setPane, ask, notify, importing } = useApp()
   const [rows, set] = useState<Summary[]>([])
   const [at, go] = useState(0)
   useEffect(() => {
@@ -132,13 +132,23 @@ export function Chats() {
           Import a JSONL file as a new chat, or export the selected branch and compatible swipes.
         </p>
         <div className="row">
-          <button className="subtle grow" onClick={() => void act({ type: 'import' })}>
-            <Upload size={15} />
-            Import JSONL
-          </button>
+          {importing === undefined ? (
+            <button className="subtle grow" onClick={() => void act({ type: 'import' })}>
+              <Upload size={15} />
+              Import JSONL
+            </button>
+          ) : (
+            <button
+              className="subtle grow"
+              aria-label="Cancel import"
+              onClick={() => void act({ type: 'cancel' })}
+            >
+              Cancel import · {importing.toLocaleString()}
+            </button>
+          )}
           <button
             className="subtle grow"
-            disabled={!state.active}
+            disabled={importing !== undefined || !state.active}
             onClick={() => void act({ type: 'export' })}
           >
             <Download size={15} />
@@ -484,6 +494,11 @@ export function Queue() {
             </button>
           </div>
         </>
+      )}
+      {p.waiting > p.queue.length && (
+        <p>
+          Showing the next {p.queue.length} of {p.waiting} queued sentences.
+        </p>
       )}
       {p.queue.map((q) => (
         <div key={q.id} className="row">

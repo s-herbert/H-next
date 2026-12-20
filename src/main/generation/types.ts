@@ -1,7 +1,10 @@
 import type { Call, MediaRef, Usage } from '../../shared/chat'
 import type { Profile } from '../../shared/settings'
 
+// Provider-only, bounded to the lifetime of a single generation.
+export type Continuation = { protocol: 'responses'; items: Record<string, unknown>[] }
 export interface PromptMessage {
+  continuations?: Continuation[]
   role: 'user' | 'assistant' | 'system'
   content: string
   toolCalls?: Call[]
@@ -22,6 +25,7 @@ export interface Delta {
   content?: string
   thinking?: string
   calls?: Call[]
+  continuation?: Continuation
   usage?: Usage
 }
 export interface Model {

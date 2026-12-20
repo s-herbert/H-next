@@ -41,3 +41,25 @@ With one enabled backend, a dedicated utility process costs the same process cou
 The backend imports the reviewed bytes in memory. Renderer modules are served only for active packages through a content-addressed scheme. A per-activation token scopes effects, subscriptions and audio. The message bridge handles deadlines and cancellation in both directions. Recovery releases the old registrations and attempts one restart, with no automatic replay. Normal shutdown waits for bounded cleanup. See [Plugins](plugins.md) for the SDK, full trust model and data retention.
 
 The package test creates a separate hidden application under artifacts with the same ASAR layout and extra resources. Its fixtures, offline model and diagnostics are compiled out of the production target. The production target remains unsigned until a distribution identity is configured.
+
+## Verification follow-up
+
+### Transfers and story identity
+
+JSONL imports run in a separate Electron utility process. It reads 64 KiB chunks, rejects invalid UTF-8 and limits input to 100 MiB. Rows, swipes, FTS entries and the local story prompt commit together. The main process keeps the old story open until that transaction finishes. Cancel stops the worker. Player position changes are buffered during the write. Removing the last message that references an image reclaims its bytes. An interrupted send can also leave an unattached image, so startup sweeps for orphans.
+
+A story selects its own prompt. Shared presets can be edited across stories. Imported chats get a local preset, so opening an existing conversation never substitutes the sample character into it. [SillyTavern's chat writer](https://github.com/SillyTavern/SillyTavern/blob/release/public/script.js#L6851-L6856) uses placeholder names in newer files. When the header lacks a usable participant, take the first named message of that role as the default. Each original speaker stays on their own message. A sidequest inherits the preset selection and a copy of any local prompt.
+
+### Requests and tools
+
+Tool choices and description overrides belong to the preset. They use both the owner and tool name. A missing tool keeps its override. Each model continuation refreshes the context variables and retains the original request, even when the history limit is one. Chat Completions places all tool replies before a captured frame so an image cannot split their batch.
+
+OpenAI and Meta have Responses profiles. The Chat Completions profile and compatible HTTP servers remain available. The Responses adapter follows the [function calling](https://developers.openai.com/api/docs/guides/function-calling) and [stateless reasoning](https://developers.openai.com/api/docs/guides/reasoning) guides. It requests `store: false`, accepts streaming or complete messages and uses the provider's call ID for each tool result. Exact response items, including opaque provider state, only live in memory for subsequent rounds of that turn. Only the portable transcript and displayable summaries are retained for future turns. Provider-side data retention depends on the account and service. Model IDs can be changed to match account access.
+
+### Renderer lifetimes
+
+A page reload cancels pending generation, speech and local transfers, detaches both decks and establishes a fresh plugin bridge. A late acknowledgement cannot complete a new request. Input drafts clear when a turn is accepted. Dictation ignores late permissions and transcripts after dismissal and releases the microphone on every exit path.
+
+Completed words retain their measured widths as deltas arrive. A still scene settles to a final frame with all text visible. The video layer uploads frames on presentation callbacks. Stop releases the element, frame texture and playback source. The audio graph suspends when idle. Speech batches expose a bounded preview of the pending queue and prepare at most two clips. The hidden app workflows check real decoding, audio levels and cleanup in addition to the service tests.
+
+The macOS bundle uses a rendered version of the stage emblem. Regenerate it with `sips -s format png -z 1024 1024 build/icon.svg --out build/icon.png`. Both macOS builds list the single example ZIP explicitly so unrelated development archives stay out of the package.

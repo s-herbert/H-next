@@ -82,14 +82,25 @@ else {
         (wc, permission) =>
           permission === 'media' && wc === win?.webContents && !!core?.micAllowed(),
       )
+      const development = app.isPackaged
+        ? undefined
+        : __VERIFY__
+          ? process.env.HN_DEV_URL
+          : process.env.ELECTRON_RENDERER_URL
+      if (__VERIFY__ && development && !/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(development))
+        throw Error('Expected isolated dev server')
       if (__VERIFY__)
         sessionData.webRequest.onBeforeRequest(
           { urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] },
-          (_details, cb) => cb({ cancel: true }),
+          (details, cb) =>
+            cb({
+              cancel:
+                !development ||
+                new URL(details.url).origin.replace(/^ws:/, 'http:') !== development,
+            }),
         )
       const page =
-        (!__VERIFY__ && !app.isPackaged && process.env.ELECTRON_RENDERER_URL) ||
-        pathToFileURL(join(import.meta.dirname, '../renderer/index.html')).href
+        development || pathToFileURL(join(import.meta.dirname, '../renderer/index.html')).href
       win = new BrowserWindow({
         width: 1360,
         height: 860,

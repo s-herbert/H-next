@@ -13,6 +13,16 @@ const blockSchema = z.object({
   content: text,
   keywords: z.array(label).max(200),
 })
+const overrideSchema = z.object({
+  owner: id,
+  name: id,
+  enabled: z.boolean(),
+  description: z.string().max(3000).optional(),
+})
+export type Override = z.infer<typeof overrideSchema>
+export type ToolInfo = Pick<Override, 'owner' | 'name'> & { description: string }
+export const actionKey = ({ owner, name }: Pick<Override, 'owner' | 'name'>) => owner + '/' + name
+export const localStory = 'local-story'
 export const presetSchema = z
   .object({
     id,
@@ -25,6 +35,11 @@ export const presetSchema = z
     character: label,
     persona: text,
     greeting: text,
+    overrides: z
+      .array(overrideSchema)
+      .max(512)
+      .refine((a) => new Set(a.map(actionKey)).size === a.length, 'Duplicate tool rule')
+      .optional(),
   })
   .refine(
     (p) => p.blocks.filter((b) => b.kind === 'history' && b.enabled).length === 1,
@@ -35,7 +50,8 @@ export type PromptBlock = z.infer<typeof blockSchema>
 const profileSchema = z.object({
   id,
   name: label,
-  protocol: z.enum(['demo', 'openai', 'anthropic', 'gemini']),
+  protocol: z.enum(['demo', 'openai', 'responses', 'anthropic', 'gemini']),
+  effort: z.enum(['low', 'medium', 'high', 'xhigh']).optional(),
   baseUrl: z.string().max(500),
   model: z.string().max(200),
   temperature: z.number().min(0).max(2),
@@ -66,7 +82,7 @@ export const settingsSchema = z
   .object({
     profiles: z.array(profileSchema).min(1).max(60),
     profileId: id,
-    presets: z.array(presetSchema).min(1).max(100),
+    presets: z.array(presetSchema).min(1).max(101),
     presetId: id,
     rejectionPrefixes: z.array(z.string().trim().min(1).max(500)).max(200),
     speech: speechSchema,
@@ -125,12 +141,22 @@ export function profile(
     safety: 'provider',
   }
 }
+export const reasoningProfile = (p: Profile) =>
+  p.protocol === 'responses' &&
+  (!!p.effort || /^(?:o\d|gpt-(?:[5-9]|\d{2,})\b|muse-spark)/i.test(p.model))
 export const defaults: Settings = {
   profileId: 'local-preview',
   profiles: [
     profile('local-preview', 'Offline preview', 'demo', '', 'Story sampler', false),
     profile('ollama', 'Ollama', 'openai', 'http://127.0.0.1:11434/v1', 'llama3.2', false),
-    profile('openai', 'OpenAI', 'openai', 'https://api.openai.com/v1', 'gpt-4.1-mini'),
+    profile('openai-responses', 'OpenAI', 'responses', 'https://api.openai.com/v1', 'gpt-5.4-mini'),
+    profile(
+      'openai',
+      'OpenAI Chat Completions',
+      'openai',
+      'https://api.openai.com/v1',
+      'gpt-4.1-mini',
+    ),
     profile('claude', 'Claude', 'anthropic', 'https://api.anthropic.com/v1', 'claude-sonnet-4-5'),
     profile(
       'gemini',
@@ -143,13 +169,7 @@ export const defaults: Settings = {
     profile('grok', 'Grok', 'openai', 'https://api.x.ai/v1', 'grok-4'),
     profile('glm', 'GLM', 'openai', 'https://api.z.ai/api/paas/v4', 'glm-4.6'),
     profile('moonshot', 'Moonshot', 'openai', 'https://api.moonshot.ai/v1', 'kimi-k2-0905-preview'),
-    profile(
-      'meta',
-      'Meta',
-      'openai',
-      'https://api.meta.ai/v1',
-      'Llama-4-Maverick-17B-128E-Instruct-FP8',
-    ),
+    profile('meta', 'Meta', 'responses', 'https://api.meta.ai/v1', 'muse-spark-1.3'),
     profile(
       'custom',
       'OpenAI compatible',

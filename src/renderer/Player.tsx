@@ -9,6 +9,7 @@ export function clock(seconds: number) {
 }
 export function Waveform({ player }: { player: Deck }) {
   const ref = useRef<HTMLCanvasElement>(null)
+  const playing = useSyncExternalStore(player.subscribe, () => player.snapshot().progress.playing)
   useEffect(() => {
     const canvas = ref.current!,
       c = canvas.getContext('2d')!
@@ -16,10 +17,12 @@ export function Waveform({ player }: { player: Deck }) {
     let raf = 0,
       last = 0
     function frame(now: number) {
-      raf = requestAnimationFrame(frame)
-      if (now - last < 36) return
-      last = now
-      player.analyser?.getByteFrequencyData(bins)
+      if (playing) {
+        raf = requestAnimationFrame(frame)
+        if (now > 0 && now - last < 36) return
+        last = now
+        player.analyser?.getByteFrequencyData(bins)
+      }
       c.clearRect(0, 0, canvas.width, canvas.height)
       const count = Math.floor(canvas.width / 9)
       for (let i = 0; i < count; i++) {
@@ -35,7 +38,7 @@ export function Waveform({ player }: { player: Deck }) {
     }
     frame(0)
     return () => cancelAnimationFrame(raf)
-  }, [player])
+  }, [player, playing])
   return <canvas aria-hidden ref={ref} className="spectrum" width={630} height={105} />
 }
 export function NowPlaying() {

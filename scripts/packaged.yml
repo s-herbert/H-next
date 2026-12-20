@@ -15,6 +15,7 @@ extraResources:
   - from: artifacts/plugins
     to: plugins
     filter:
-      - '*.zip'
+      - 'binaurals.zip'
 mac:
   identity: null
+  icon: build/icon.png

@@ -39,6 +39,7 @@ const publicTrack = ({ id, name, kind }: Source) => ({ id, name, kind })
 export class Media {
   private tracks: Source[]
   private progress: Record<Kind, Progress>
+  private held = false
   private lastSaved = new Map<Kind, number>()
   private inflight = new Map<string, (reply: PlayerReply) => void>()
   constructor(
@@ -60,7 +61,7 @@ export class Media {
     return { audio: deck('audio'), video: deck('video') }
   }
   private save(start?: Track) {
-    this.db.write('playlist', this.tracks)
+    if (!this.held) this.db.write('playlist', this.tracks)
     this.emit({ kind: 'playlist', media: this.state(), start })
   }
   async add(paths: string[]) {
@@ -112,10 +113,20 @@ export class Media {
     }
     this.save()
   }
+  // Avoid blocking a synchronous connection on the import worker’s write lock.
+  holdWrites(hold: boolean) {
+    this.held = hold
+    if (!hold)
+      this.db.transaction(() => {
+        this.db.write('playlist', this.tracks)
+        for (const p of Object.values(this.progress)) this.record(p, true)
+      })
+  }
   record(p: Progress, force = false) {
     if (p.id && !this.tracks.some((t) => t.kind === p.kind && t.id === p.id)) return
     const last = this.progress[p.kind]
     this.progress[p.kind] = p
+    if (this.held) return
     if (
       force ||
       last.id !== p.id ||
@@ -200,13 +211,26 @@ export class Media {
     this.db.run('INSERT OR IGNORE INTO images(id,mime,bytes) VALUES(?,?,?)', id, mime, data)
     return { id, mime, name: basename(name) }
   }
+  discardUnused(id?: string) {
+    // A cancelled turn can end after an image was staged and before its message was committed.
+    const condition = id ? 'id=? AND ' : ''
+    this.db.run(
+      `DELETE FROM images WHERE ${condition}NOT EXISTS (
+        SELECT 1 FROM messages WHERE image IS NOT NULL AND json_extract(image,'$.id')=images.id
+      )`,
+      ...(id ? [id] : []),
+    )
+  }
   encode(image: MediaRef) {
     const row = this.db.get<{ bytes: Uint8Array }>('SELECT bytes FROM images WHERE id=?', image.id)
     if (!row) throw Error('Attachment missing')
     return Buffer.from(row.bytes).toString('base64')
   }
   close() {
-    for (const p of Object.values(this.progress)) this.record(p, true)
+    this.detach()
+  }
+  detach() {
+    for (const p of Object.values(this.progress)) this.record({ ...p, playing: false }, true)
     for (const [id, done] of this.inflight) done({ id, error: 'Media closed' })
     this.inflight.clear()
   }

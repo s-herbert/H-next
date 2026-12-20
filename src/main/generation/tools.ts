@@ -67,6 +67,7 @@ export class ToolBox {
       )
     } catch (error) {
       if (signal.aborted) return skipped('cancelled')
+      if (this.find(call.name) !== tool) return skipped('unavailable')
       return {
         success: false,
         text: error instanceof Error ? error.message : 'Tool execution failed',

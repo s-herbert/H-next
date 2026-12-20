@@ -10,7 +10,16 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react'
-import { presetOf, presetSchema, type Preset, type PromptBlock } from '../shared/settings'
+import {
+  actionKey,
+  type Override,
+  type ToolInfo,
+  localStory,
+  presetOf,
+  presetSchema,
+  type Preset,
+  type PromptBlock,
+} from '../shared/settings'
 import { Field, Toggle } from './Fields'
 import { Icon, Sheet } from './components'
 import { useApp } from './Session'
@@ -89,6 +98,62 @@ function Variable({
       />
       <Icon icon={Trash2} label="Remove variable" onClick={remove} />
     </div>
+  )
+}
+function ActionRules({ preset, update }: { preset: Preset; update: (p: Partial<Preset>) => void }) {
+  const { state } = useApp()
+  const tools = new Map(state.toolInfo.map((t) => [actionKey(t), t]))
+  const rules = new Map(preset.overrides?.map((r) => [actionKey(r), r]))
+  const keys = new Set([...tools.keys(), ...rules.keys()])
+  const modify = (key: string, rule?: Override) => {
+    const overrides = (preset.overrides ?? []).filter((r) => actionKey(r) !== key)
+    if (rule && (!rule.enabled || rule.description)) overrides.push(rule)
+    update({ overrides })
+  }
+  return (
+    <>
+      <p>
+        Choose which actions the model can request with this preset. Your provider must also allow
+        tools. Manual controls stay available.
+      </p>
+      {!keys.size && <p>No tools are enabled in the app.</p>}
+      {[...keys].map((key) => {
+        const tool: ToolInfo | undefined = tools.get(key)
+        const saved = rules.get(key)
+        const rule = saved ?? { name: tool!.name, owner: tool!.owner, enabled: true }
+        return (
+          <div className="group" key={key}>
+            <Toggle
+              label={rule.name}
+              detail={rule.owner + (tool ? '' : ' · Unavailable')}
+              on={rule.enabled}
+              disabled={!tool}
+              change={(enabled) => modify(key, { ...rule, enabled })}
+            />
+            {tool && (
+              <Field
+                label="Model instructions"
+                detail="Leave empty to use the original tool description."
+              >
+                <textarea
+                  rows={3}
+                  aria-label={'Instructions for ' + rule.name}
+                  placeholder={tool.description}
+                  value={rule.description ?? ''}
+                  maxLength={3000}
+                  onChange={(e) => modify(key, { ...rule, description: e.target.value })}
+                />
+              </Field>
+            )}
+            {saved && (
+              <button className="link" onClick={() => modify(key)}>
+                Reset {rule.name}
+              </button>
+            )}
+          </div>
+        )
+      })}
+    </>
   )
 }
 export function Prompts() {
@@ -174,6 +239,7 @@ export function Prompts() {
           {value.presets.map((p) => (
             <option key={p.id} value={p.id}>
               {p.name}
+              {p.id === localStory ? ' · This chat' : ''}
             </option>
           ))}
         </select>
@@ -192,7 +258,10 @@ export function Prompts() {
         <Icon
           label="Remove preset"
           icon={Trash2}
-          disabled={value.presets.length === 1}
+          disabled={
+            current.id !== localStory &&
+            value.presets.filter((p) => p.id !== localStory).length === 1
+          }
           onClick={() =>
             ask({
               title: 'Remove preset?',
@@ -205,7 +274,7 @@ export function Prompts() {
         />
       </div>
       <div className="segments">
-        {['Persona', 'Blocks', 'Variables'].map((name) => (
+        {['Persona', 'Blocks', 'Variables', 'Tools'].map((name) => (
           <button key={name} aria-pressed={section === name} onClick={() => choose(name)}>
             {name}
           </button>
@@ -213,6 +282,11 @@ export function Prompts() {
       </div>
       {section === 'Persona' ? (
         <>
+          <p>
+            {current.id === localStory
+              ? 'This preset belongs to this conversation. Duplicate it to share it with other chats.'
+              : 'This chat remembers the selected preset. Editing a shared preset updates every chat that uses it.'}
+          </p>
           <Field label="Preset title">
             <input
               aria-label="Preset title"
@@ -372,6 +446,8 @@ export function Prompts() {
             Add block
           </button>
         </>
+      ) : section === 'Tools' ? (
+        <ActionRules preset={current} update={update} />
       ) : (
         <>
           <p>Use double braces in prompt blocks or a new message. Unknown names remain visible.</p>
@@ -379,6 +455,7 @@ export function Prompts() {
             {
               '{{char}} {{user}} {{description}} {{persona}} {{scenario}} {{date}} {{time}} {{lastMessage}} {{sidequest}} {{video.status}} {{audio.status}}'
             }
+            {state.plugins.installed.flatMap((p) => p.variables.map((key) => ' {{' + key + '}}'))}
           </code>
           {Object.entries(current.variables).map(([name, v]) => (
             <Variable

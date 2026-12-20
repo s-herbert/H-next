@@ -1,6 +1,7 @@
 import type { MediaRef } from '../../shared/chat'
 import type { PromptMessage, Request } from '../generation/types'
 import { endpoint } from '../settings'
+import { responsesBody } from './responses'
 
 export type ResolveImage = (image: MediaRef) => string
 export function splitRounds(messages: PromptMessage[]) {
@@ -31,6 +32,7 @@ export function splitRounds(messages: PromptMessage[]) {
         role: 'assistant',
         content: message.content.slice(from, until),
         toolCalls: calls,
+        continuations: message.continuations,
       })
       for (const call of calls) {
         const output = outputs.get(call.id)
@@ -45,20 +47,28 @@ export function splitRounds(messages: PromptMessage[]) {
 }
 function openAI(messages: PromptMessage[], image: ResolveImage) {
   const rows: unknown[] = []
+  const frames: MediaRef[] = []
+  const visual = (ref: MediaRef) => ({
+    type: 'image_url',
+    image_url: { url: 'data:' + ref.mime + ';base64,' + image(ref) },
+  })
+  const attachFrames = () => {
+    if (!frames.length) return
+    // A user image may follow a batch only after all requested tool IDs are answered.
+    rows.push({
+      role: 'user',
+      content: [{ type: 'text', text: 'Current frame' }, ...frames.map(visual)],
+    })
+    frames.length = 0
+  }
   for (const m of messages) {
     if (m.toolResult) {
       rows.push({ role: 'tool', tool_call_id: m.toolResult.toolUseId, content: m.content })
-      if (!m.image) continue
+      if (m.image) frames.push(m.image)
+      continue
     }
-    const content = m.image
-      ? [
-          { type: 'text', text: m.toolResult ? 'Current frame' : m.content },
-          {
-            type: 'image_url',
-            image_url: { url: 'data:' + m.image.mime + ';base64,' + image(m.image) },
-          },
-        ]
-      : m.content
+    attachFrames()
+    const content = m.image ? [{ type: 'text', text: m.content }, visual(m.image)] : m.content
     rows.push({
       role: m.role,
       content,
@@ -69,6 +79,7 @@ function openAI(messages: PromptMessage[], image: ResolveImage) {
       })),
     })
   }
+  attachFrames()
   return rows
 }
 function anthropic(messages: PromptMessage[], image: ResolveImage) {
@@ -184,6 +195,8 @@ export function encode(request: Request, key: string, image: ResolveImage) {
     return { url, headers, body }
   }
   if (key) headers.authorization = 'Bearer ' + key
+  if (p.protocol === 'responses')
+    return { url: base + '/responses', headers, body: responsesBody(request, messages, image) }
   const official = new URL(base).hostname === 'api.openai.com'
   const reasoning = official && /^(?:o\d|gpt-5)/.test(p.model)
   const body = {

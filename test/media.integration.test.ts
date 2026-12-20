@@ -1,3 +1,4 @@
+import { Conversations } from '../src/main/chat/conversations'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { onDisk } from './disk'
@@ -58,5 +59,40 @@ it('exposes frame sharing only on opt-in, with a separately validated tool', () 
       ),
     ).rejects.toThrow('Unsupported')
     expect(() => media.image(new Uint8Array([1]), 'fake.jpg')).toThrow()
+    media.close()
+  }))
+
+it('reclaims an attachment when its final message or conversation is removed', () =>
+  onDisk(async ({ db }) => {
+    const media = new Media(db, () => {})
+    const chat = new Conversations(db)
+    const bytes = new Uint8Array([255, 216, 255, 0])
+    const image = media.image(bytes, 'first.jpg')
+    const first = chat.add({ role: 'user', content: 'First', speaker: 'You', image })
+    const original = chat.current.id
+    const other = chat.create('Other')
+    chat.add({
+      role: 'user',
+      content: 'Second',
+      speaker: 'You',
+      image: media.image(bytes, 'second.jpg'),
+    })
+    media.discardUnused(image.id)
+    chat.open(original)
+    chat.delete(first.id)
+    expect(media.encode(image)).toBe(Buffer.from(bytes).toString('base64'))
+    chat.removeConversation(other.id)
+    expect(() => media.encode(image)).toThrow('Attachment missing')
+    const again = chat.add({
+      role: 'user',
+      content: 'Third',
+      speaker: 'You',
+      image: media.image(bytes, 'third.jpg'),
+    })
+    chat.delete(again.id)
+    expect(() => media.encode(image)).toThrow('Attachment missing')
+    media.image(bytes, 'cancelled.jpg')
+    media.discardUnused(image.id)
+    expect(() => media.encode(image)).toThrow('Attachment missing')
     media.close()
   }))
