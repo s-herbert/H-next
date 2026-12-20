@@ -1,0 +1,1258 @@
+{
+  "retry, reopen, swipe and continue": [
+    {
+      "step": "before restart",
+      "messages": [
+        {
+          "id": "m1",
+          "parent": null,
+          "role": "user",
+          "content": "Hello",
+          "hidden": false
+        },
+        {
+          "id": "m2",
+          "parent": "m1",
+          "role": "assistant",
+          "content": "Reply A",
+          "hidden": false
+        },
+        {
+          "id": "m3",
+          "parent": "m1",
+          "role": "assistant",
+          "content": "Reply B",
+          "hidden": false
+        }
+      ],
+      "active": "m3",
+      "requests": [
+        [
+          {
+            "role": "user",
+            "content": "Hello"
+          }
+        ],
+        [
+          {
+            "role": "user",
+            "content": "Hello"
+          }
+        ]
+      ],
+      "deltas": [
+        "Reply ",
+        "A",
+        "Reply ",
+        "B"
+      ],
+      "errors": [],
+      "actions": []
+    },
+    {
+      "step": "reopened",
+      "messages": [
+        {
+          "id": "m1",
+          "parent": null,
+          "role": "user",
+          "content": "Hello",
+          "hidden": false
+        },
+        {
+          "id": "m2",
+          "parent": "m1",
+          "role": "assistant",
+          "content": "Reply A",
+          "hidden": false
+        },
+        {
+          "id": "m3",
+          "parent": "m1",
+          "role": "assistant",
+          "content": "Reply B",
+          "hidden": false
+        }
+      ],
+      "active": "m3",
+      "requests": [],
+      "deltas": [],
+      "errors": [],
+      "actions": []
+    },
+    {
+      "step": "finished",
+      "messages": [
+        {
+          "id": "m1",
+          "parent": null,
+          "role": "user",
+          "content": "Hello",
+          "hidden": false
+        },
+        {
+          "id": "m2",
+          "parent": "m1",
+          "role": "assistant",
+          "content": "Reply A",
+          "hidden": false
+        },
+        {
+          "id": "m3",
+          "parent": "m1",
+          "role": "assistant",
+          "content": "Reply B",
+          "hidden": false
+        },
+        {
+          "id": "m4",
+          "parent": "m2",
+          "role": "user",
+          "content": "Continue",
+          "hidden": false
+        },
+        {
+          "id": "m5",
+          "parent": "m4",
+          "role": "assistant",
+          "content": "Next",
+          "hidden": false
+        }
+      ],
+      "active": "m5",
+      "requests": [
+        [
+          {
+            "role": "user",
+            "content": "Hello"
+          },
+          {
+            "role": "assistant",
+            "content": "Reply A"
+          },
+          {
+            "role": "user",
+            "content": "Continue"
+          }
+        ]
+      ],
+      "deltas": [
+        "Next"
+      ],
+      "errors": [],
+      "actions": []
+    }
+  ],
+  "search after edits, hide, reopen and delete": [
+    {
+      "query": "violet",
+      "results": []
+    },
+    {
+      "query": "indigo",
+      "results": [
+        "m1"
+      ]
+    },
+    {
+      "step": "before restart",
+      "messages": [
+        {
+          "id": "m2",
+          "parent": null,
+          "role": "user",
+          "content": "Question",
+          "hidden": false
+        },
+        {
+          "id": "m1",
+          "parent": "m2",
+          "role": "assistant",
+          "content": "Indigo",
+          "hidden": true
+        }
+      ],
+      "active": "m1",
+      "requests": [
+        [
+          {
+            "role": "user",
+            "content": "Question"
+          }
+        ]
+      ],
+      "deltas": [
+        "Violet"
+      ],
+      "errors": [],
+      "actions": []
+    },
+    {
+      "step": "reopened",
+      "messages": [
+        {
+          "id": "m2",
+          "parent": null,
+          "role": "user",
+          "content": "Question",
+          "hidden": false
+        },
+        {
+          "id": "m1",
+          "parent": "m2",
+          "role": "assistant",
+          "content": "Indigo",
+          "hidden": true
+        }
+      ],
+      "active": "m1",
+      "requests": [],
+      "deltas": [],
+      "errors": [],
+      "actions": []
+    },
+    {
+      "query": "indigo",
+      "results": []
+    },
+    {
+      "query": "indigo",
+      "results": [
+        "m1"
+      ]
+    },
+    {
+      "query": "indigo",
+      "results": []
+    },
+    {
+      "query": "Question",
+      "results": []
+    },
+    {
+      "step": "before restart",
+      "messages": [],
+      "active": null,
+      "requests": [],
+      "deltas": [],
+      "errors": [],
+      "actions": []
+    },
+    {
+      "step": "reopened",
+      "messages": [],
+      "active": null,
+      "requests": [],
+      "deltas": [],
+      "errors": [],
+      "actions": []
+    },
+    {
+      "query": "indigo",
+      "results": []
+    },
+    {
+      "step": "finished",
+      "messages": [],
+      "active": null,
+      "requests": [],
+      "deltas": [],
+      "errors": [],
+      "actions": []
+    }
+  ],
+  "search both alternatives after branch change and restart": [
+    {
+      "step": "before restart",
+      "messages": [
+        {
+          "id": "m1",
+          "parent": null,
+          "role": "user",
+          "content": "Question",
+          "hidden": false
+        },
+        {
+          "id": "m2",
+          "parent": "m1",
+          "role": "assistant",
+          "content": "Violet",
+          "hidden": false
+        },
+        {
+          "id": "m3",
+          "parent": "m1",
+          "role": "assistant",
+          "content": "Indigo",
+          "hidden": false
+        }
+      ],
+      "active": "m2",
+      "requests": [
+        [
+          {
+            "role": "user",
+            "content": "Question"
+          }
+        ],
+        [
+          {
+            "role": "user",
+            "content": "Question"
+          }
+        ]
+      ],
+      "deltas": [
+        "Violet",
+        "Indigo"
+      ],
+      "errors": [],
+      "actions": []
+    },
+    {
+      "step": "reopened",
+      "messages": [
+        {
+          "id": "m1",
+          "parent": null,
+          "role": "user",
+          "content": "Question",
+          "hidden": false
+        },
+        {
+          "id": "m2",
+          "parent": "m1",
+          "role": "assistant",
+          "content": "Violet",
+          "hidden": false
+        },
+        {
+          "id": "m3",
+          "parent": "m1",
+          "role": "assistant",
+          "content": "Indigo",
+          "hidden": false
+        }
+      ],
+      "active": "m2",
+      "requests": [],
+      "deltas": [],
+      "errors": [],
+      "actions": []
+    },
+    {
+      "query": "violet",
+      "results": [
+        "m2"
+      ]
+    },
+    {
+      "query": "indigo",
+      "results": [
+        "m3"
+      ]
+    },
+    {
+      "step": "finished",
+      "messages": [
+        {
+          "id": "m1",
+          "parent": null,
+          "role": "user",
+          "content": "Question",
+          "hidden": false
+        },
+        {
+          "id": "m2",
+          "parent": "m1",
+          "role": "assistant",
+          "content": "Violet",
+          "hidden": false
+        },
+        {
+          "id": "m3",
+          "parent": "m1",
+          "role": "assistant",
+          "content": "Indigo",
+          "hidden": false
+        }
+      ],
+      "active": "m2",
+      "requests": [],
+      "deltas": [],
+      "errors": [],
+      "actions": []
+    }
+  ],
+  "prompt ordering, interpolation and hidden history": [
+    {
+      "step": "finished",
+      "messages": [
+        {
+          "id": "m1",
+          "parent": null,
+          "role": "user",
+          "content": "Hello orbit",
+          "hidden": false
+        },
+        {
+          "id": "m2",
+          "parent": "m1",
+          "role": "assistant",
+          "content": "Secret",
+          "hidden": true
+        },
+        {
+          "id": "m3",
+          "parent": "m2",
+          "role": "user",
+          "content": "Next",
+          "hidden": false
+        },
+        {
+          "id": "m4",
+          "parent": "m3",
+          "role": "assistant",
+          "content": "Done",
+          "hidden": false
+        }
+      ],
+      "active": "m4",
+      "requests": [
+        [
+          {
+            "role": "system",
+            "content": "Start orbit"
+          },
+          {
+            "role": "user",
+            "content": "Hello orbit"
+          }
+        ],
+        [
+          {
+            "role": "system",
+            "content": "Start orbit"
+          },
+          {
+            "role": "user",
+            "content": "Hello orbit"
+          },
+          {
+            "role": "user",
+            "content": "Next"
+          }
+        ]
+      ],
+      "deltas": [
+        "Secret",
+        "Done"
+      ],
+      "errors": [],
+      "actions": []
+    }
+  ],
+  "stream ordering and cancellation preserve only the accepted prefix": [
+    {
+      "step": "before restart",
+      "messages": [
+        {
+          "id": "m1",
+          "parent": null,
+          "role": "user",
+          "content": "Abort this",
+          "hidden": false
+        },
+        {
+          "id": "m2",
+          "parent": "m1",
+          "role": "assistant",
+          "content": "Hello",
+          "hidden": false
+        }
+      ],
+      "active": "m2",
+      "requests": [
+        [
+          {
+            "role": "user",
+            "content": "Abort this"
+          }
+        ]
+      ],
+      "deltas": [
+        "Hello"
+      ],
+      "errors": [],
+      "actions": []
+    },
+    {
+      "step": "reopened",
+      "messages": [
+        {
+          "id": "m1",
+          "parent": null,
+          "role": "user",
+          "content": "Abort this",
+          "hidden": false
+        },
+        {
+          "id": "m2",
+          "parent": "m1",
+          "role": "assistant",
+          "content": "Hello",
+          "hidden": false
+        }
+      ],
+      "active": "m2",
+      "requests": [],
+      "deltas": [],
+      "errors": [],
+      "actions": []
+    },
+    {
+      "step": "finished",
+      "messages": [
+        {
+          "id": "m1",
+          "parent": null,
+          "role": "user",
+          "content": "Abort this",
+          "hidden": false
+        },
+        {
+          "id": "m2",
+          "parent": "m1",
+          "role": "assistant",
+          "content": "Hello",
+          "hidden": false
+        },
+        {
+          "id": "m3",
+          "parent": "m2",
+          "role": "user",
+          "content": "Again",
+          "hidden": false
+        },
+        {
+          "id": "m4",
+          "parent": "m3",
+          "role": "assistant",
+          "content": "OneTwo",
+          "hidden": false
+        }
+      ],
+      "active": "m4",
+      "requests": [
+        [
+          {
+            "role": "user",
+            "content": "Abort this"
+          },
+          {
+            "role": "assistant",
+            "content": "Hello"
+          },
+          {
+            "role": "user",
+            "content": "Again"
+          }
+        ]
+      ],
+      "deltas": [
+        "One",
+        "Two"
+      ],
+      "errors": [],
+      "actions": []
+    }
+  ],
+  "provider failure after a partial reply survives restart and retry": [
+    {
+      "step": "before restart",
+      "messages": [
+        {
+          "id": "m1",
+          "parent": null,
+          "role": "user",
+          "content": "test",
+          "hidden": false
+        },
+        {
+          "id": "m2",
+          "parent": "m1",
+          "role": "assistant",
+          "content": "partial",
+          "hidden": false
+        }
+      ],
+      "active": "m2",
+      "requests": [
+        [
+          {
+            "role": "user",
+            "content": "test"
+          }
+        ]
+      ],
+      "deltas": [
+        "par",
+        "tial"
+      ],
+      "errors": [
+        "outage"
+      ],
+      "actions": []
+    },
+    {
+      "step": "reopened",
+      "messages": [
+        {
+          "id": "m1",
+          "parent": null,
+          "role": "user",
+          "content": "test",
+          "hidden": false
+        },
+        {
+          "id": "m2",
+          "parent": "m1",
+          "role": "assistant",
+          "content": "partial",
+          "hidden": false
+        }
+      ],
+      "active": "m2",
+      "requests": [],
+      "deltas": [],
+      "errors": [],
+      "actions": []
+    },
+    {
+      "step": "finished",
+      "messages": [
+        {
+          "id": "m1",
+          "parent": null,
+          "role": "user",
+          "content": "test",
+          "hidden": false
+        },
+        {
+          "id": "m2",
+          "parent": "m1",
+          "role": "assistant",
+          "content": "partial",
+          "hidden": false
+        },
+        {
+          "id": "m3",
+          "parent": "m1",
+          "role": "assistant",
+          "content": "Recovered",
+          "hidden": false
+        }
+      ],
+      "active": "m3",
+      "requests": [
+        [
+          {
+            "role": "user",
+            "content": "test"
+          }
+        ]
+      ],
+      "deltas": [
+        "Recovered"
+      ],
+      "errors": [],
+      "actions": []
+    }
+  ],
+  "provider error and retry": [
+    {
+      "step": "finished",
+      "messages": [
+        {
+          "id": "m1",
+          "parent": null,
+          "role": "user",
+          "content": "Hello",
+          "hidden": false
+        },
+        {
+          "id": "m2",
+          "parent": "m1",
+          "role": "assistant",
+          "content": "",
+          "hidden": false
+        },
+        {
+          "id": "m3",
+          "parent": "m1",
+          "role": "assistant",
+          "content": "Recovered",
+          "hidden": false
+        }
+      ],
+      "active": "m3",
+      "requests": [
+        [
+          {
+            "role": "user",
+            "content": "Hello"
+          }
+        ],
+        [
+          {
+            "role": "user",
+            "content": "Hello"
+          }
+        ]
+      ],
+      "deltas": [
+        "Recovered"
+      ],
+      "errors": [
+        "Simulated outage"
+      ],
+      "actions": []
+    }
+  ],
+  "speech precedes deferred tool execution and replay needs no regeneration": [
+    {
+      "step": "finished",
+      "messages": [
+        {
+          "id": "m1",
+          "parent": null,
+          "role": "user",
+          "content": "Say something",
+          "hidden": false
+        },
+        {
+          "id": "m2",
+          "parent": "m1",
+          "role": "assistant",
+          "content": "Speaking",
+          "hidden": false,
+          "calls": [
+            {
+              "id": "test-call",
+              "name": "echo",
+              "args": {
+                "label": "Echo result"
+              }
+            }
+          ]
+        },
+        {
+          "id": "m3",
+          "parent": "m2",
+          "role": "tool",
+          "content": "Echo result",
+          "hidden": false,
+          "toolCallId": "test-call",
+          "toolName": "echo"
+        }
+      ],
+      "active": "m2",
+      "requests": [
+        [
+          {
+            "role": "user",
+            "content": "Say something"
+          }
+        ]
+      ],
+      "deltas": [
+        "Speaking"
+      ],
+      "errors": [],
+      "actions": [
+        "speech",
+        "execute",
+        "replay"
+      ]
+    }
+  ],
+  "tool-only reply continues with the persisted result in context": [
+    {
+      "step": "before restart",
+      "messages": [
+        {
+          "id": "m1",
+          "parent": null,
+          "role": "user",
+          "content": "Call echo",
+          "hidden": false
+        },
+        {
+          "id": "m2",
+          "parent": "m1",
+          "role": "assistant",
+          "content": "Finished",
+          "hidden": false,
+          "calls": [
+            {
+              "id": "test-call",
+              "name": "echo",
+              "args": {
+                "label": "Echo result"
+              }
+            }
+          ]
+        },
+        {
+          "id": "m3",
+          "parent": "m2",
+          "role": "tool",
+          "content": "Echo result",
+          "hidden": false,
+          "toolCallId": "test-call",
+          "toolName": "echo"
+        }
+      ],
+      "active": "m2",
+      "requests": [
+        [
+          {
+            "role": "user",
+            "content": "Call echo"
+          }
+        ],
+        [
+          {
+            "role": "user",
+            "content": "Call echo"
+          },
+          {
+            "role": "assistant",
+            "content": "",
+            "toolCalls": [
+              {
+                "id": "test-call",
+                "name": "echo",
+                "args": {
+                  "label": "Echo result"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": "Echo result",
+            "toolResult": {
+              "toolUseId": "test-call",
+              "toolName": "echo"
+            }
+          }
+        ]
+      ],
+      "deltas": [
+        "Finished"
+      ],
+      "errors": [],
+      "actions": [
+        "execute"
+      ]
+    },
+    {
+      "step": "reopened",
+      "messages": [
+        {
+          "id": "m1",
+          "parent": null,
+          "role": "user",
+          "content": "Call echo",
+          "hidden": false
+        },
+        {
+          "id": "m2",
+          "parent": "m1",
+          "role": "assistant",
+          "content": "Finished",
+          "hidden": false,
+          "calls": [
+            {
+              "id": "test-call",
+              "name": "echo",
+              "args": {
+                "label": "Echo result"
+              }
+            }
+          ]
+        },
+        {
+          "id": "m3",
+          "parent": "m2",
+          "role": "tool",
+          "content": "Echo result",
+          "hidden": false,
+          "toolCallId": "test-call",
+          "toolName": "echo"
+        }
+      ],
+      "active": "m2",
+      "requests": [],
+      "deltas": [],
+      "errors": [],
+      "actions": []
+    },
+    {
+      "step": "finished",
+      "messages": [
+        {
+          "id": "m1",
+          "parent": null,
+          "role": "user",
+          "content": "Call echo",
+          "hidden": false
+        },
+        {
+          "id": "m2",
+          "parent": "m1",
+          "role": "assistant",
+          "content": "Finished",
+          "hidden": false,
+          "calls": [
+            {
+              "id": "test-call",
+              "name": "echo",
+              "args": {
+                "label": "Echo result"
+              }
+            }
+          ]
+        },
+        {
+          "id": "m3",
+          "parent": "m2",
+          "role": "tool",
+          "content": "Echo result",
+          "hidden": false,
+          "toolCallId": "test-call",
+          "toolName": "echo"
+        }
+      ],
+      "active": "m2",
+      "requests": [],
+      "deltas": [],
+      "errors": [],
+      "actions": []
+    }
+  ],
+  "successive tool replies deliver each result once and in order": [
+    {
+      "step": "finished",
+      "messages": [
+        {
+          "id": "m1",
+          "parent": null,
+          "role": "user",
+          "content": "Call twice",
+          "hidden": false
+        },
+        {
+          "id": "m2",
+          "parent": "m1",
+          "role": "assistant",
+          "content": "Both done",
+          "hidden": false,
+          "calls": [
+            {
+              "id": "test-call",
+              "name": "echo",
+              "args": {
+                "label": "Echo result"
+              }
+            },
+            {
+              "id": "second-call",
+              "name": "echo",
+              "args": {
+                "label": "Second result"
+              }
+            }
+          ]
+        },
+        {
+          "id": "m3",
+          "parent": "m2",
+          "role": "tool",
+          "content": "Echo result",
+          "hidden": false,
+          "toolCallId": "test-call",
+          "toolName": "echo"
+        },
+        {
+          "id": "m4",
+          "parent": "m2",
+          "role": "tool",
+          "content": "Second result",
+          "hidden": false,
+          "toolCallId": "second-call",
+          "toolName": "echo"
+        }
+      ],
+      "active": "m2",
+      "requests": [
+        [
+          {
+            "role": "user",
+            "content": "Call twice"
+          }
+        ],
+        [
+          {
+            "role": "user",
+            "content": "Call twice"
+          },
+          {
+            "role": "assistant",
+            "content": "",
+            "toolCalls": [
+              {
+                "id": "test-call",
+                "name": "echo",
+                "args": {
+                  "label": "Echo result"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": "Echo result",
+            "toolResult": {
+              "toolUseId": "test-call",
+              "toolName": "echo"
+            }
+          }
+        ],
+        [
+          {
+            "role": "user",
+            "content": "Call twice"
+          },
+          {
+            "role": "assistant",
+            "content": "",
+            "toolCalls": [
+              {
+                "id": "test-call",
+                "name": "echo",
+                "args": {
+                  "label": "Echo result"
+                }
+              },
+              {
+                "id": "second-call",
+                "name": "echo",
+                "args": {
+                  "label": "Second result"
+                }
+              }
+            ]
+          },
+          {
+            "role": "user",
+            "content": "Echo result",
+            "toolResult": {
+              "toolUseId": "test-call",
+              "toolName": "echo"
+            }
+          },
+          {
+            "role": "user",
+            "content": "Second result",
+            "toolResult": {
+              "toolUseId": "second-call",
+              "toolName": "echo"
+            }
+          }
+        ]
+      ],
+      "deltas": [
+        "Both done"
+      ],
+      "errors": [],
+      "actions": [
+        "execute",
+        "execute"
+      ]
+    }
+  ],
+  "sidequest inherits history and places its checkpoint on return": [
+    {
+      "step": "parent",
+      "messages": [
+        {
+          "id": "m1",
+          "parent": null,
+          "role": "user",
+          "content": "Parent",
+          "hidden": false
+        },
+        {
+          "id": "m2",
+          "parent": "m1",
+          "role": "assistant",
+          "content": "Main",
+          "hidden": false
+        }
+      ],
+      "active": "m2",
+      "requests": [
+        [
+          {
+            "role": "user",
+            "content": "Parent"
+          }
+        ]
+      ],
+      "deltas": [
+        "Main"
+      ],
+      "errors": [],
+      "actions": []
+    },
+    {
+      "step": "sidequest",
+      "messages": [
+        {
+          "id": "m3",
+          "parent": null,
+          "role": "user",
+          "content": "Child",
+          "hidden": false
+        },
+        {
+          "id": "m4",
+          "parent": "m3",
+          "role": "assistant",
+          "content": "Private answer",
+          "hidden": false
+        }
+      ],
+      "active": "m4",
+      "requests": [
+        [
+          {
+            "role": "user",
+            "content": "Parent"
+          }
+        ],
+        [
+          {
+            "role": "user",
+            "content": "Parent"
+          },
+          {
+            "role": "assistant",
+            "content": "Main"
+          },
+          {
+            "role": "user",
+            "content": "Child"
+          }
+        ]
+      ],
+      "deltas": [
+        "Main",
+        "Private answer"
+      ],
+      "errors": [],
+      "actions": []
+    },
+    {
+      "step": "finished",
+      "messages": [
+        {
+          "id": "m1",
+          "parent": null,
+          "role": "user",
+          "content": "Parent",
+          "hidden": false
+        },
+        {
+          "id": "m2",
+          "parent": "m1",
+          "role": "assistant",
+          "content": "Main",
+          "hidden": false
+        },
+        {
+          "id": "m5",
+          "parent": "m2",
+          "role": "assistant",
+          "content": "Trip summary",
+          "hidden": false,
+          "type": "sidequest-checkpoint"
+        },
+        {
+          "id": "m6",
+          "parent": "m2",
+          "role": "user",
+          "content": "Back",
+          "hidden": false
+        },
+        {
+          "id": "m7",
+          "parent": "m6",
+          "role": "assistant",
+          "content": "Home",
+          "hidden": false
+        }
+      ],
+      "active": "m7",
+      "requests": [
+        [
+          {
+            "role": "user",
+            "content": "Parent"
+          }
+        ],
+        [
+          {
+            "role": "user",
+            "content": "Parent"
+          },
+          {
+            "role": "assistant",
+            "content": "Main"
+          },
+          {
+            "role": "user",
+            "content": "Child"
+          }
+        ],
+        [
+          {
+            "role": "user",
+            "content": "Parent"
+          },
+          {
+            "role": "assistant",
+            "content": "Main"
+          },
+          {
+            "role": "system",
+            "content": "<sidequest-status>\n[Sidequest: Trip Ended]\nTrip summary\n</sidequest-status>"
+          },
+          {
+            "role": "user",
+            "content": "Back"
+          }
+        ]
+      ],
+      "deltas": [
+        "Main",
+        "Private answer",
+        "Home"
+      ],
+      "errors": [],
+      "actions": []
+    }
+  ]
+}

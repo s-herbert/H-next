@@ -1,0 +1,7 @@
+out
+.verification
+artifacts
+dist
+coverage
+pnpm-lock.yaml
+test/fixtures/reference.json

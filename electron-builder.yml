@@ -1,0 +1,11 @@
+appId: org.hnext.presence
+productName: H-next
+asar: true
+files:
+  - out/**/*
+  - package.json
+protocols:
+  - name: H-next
+    schemes: [h-next]
+mac:
+  category: public.app-category.entertainment
