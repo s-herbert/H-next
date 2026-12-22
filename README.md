@@ -1,6 +1,8 @@
 # H-next
 
-An Electron roleplay app built around a single scene. The current reply, captions, local media and controls share the stage. Alternative takes stay available when the story moves on.
+H-next is a presence engine for LLM roleplay grounded in everyday life. A character can speak directly to you through live captions and voice, control local media and use tools you enable.
+
+See [Product direction](docs/product.md) for how this shapes the interface, playback and plugins.
 
 ## Start
 
@@ -14,9 +16,9 @@ pnpm dev
 
 With a matching Node version already active, skip `nvm use`. For a local desktop build, run `pnpm package`. The unpacked app goes under `dist/`. On Apple Silicon, open `dist/mac-arm64/H-next.app`. No distribution signing identity is included.
 
-**Begin** starts the observatory scene with Mara. **Offline preview** cycles through four authored lines so you can try the stage, voices and playlists without an account. For live chat, select a provider in the top bar, choose a model you have access to, configure its key if needed and save. A local Ollama or other Chat Completions server on loopback can run without a key. Local server software and model weights are separate.
+In the bundled demo, **Begin** opens a conversation with Mara at the observatory. **Offline preview** cycles through four authored lines so you can try the stage, voices and playlists without an account. For live chat, select a provider in the top bar, choose a model you have access to, configure its key if needed and save. A local Ollama or other Chat Completions server on loopback can run without a key. Local server software and model weights are separate.
 
-## Use the stage
+## Using H-next
 
 - **Prompts** controls character, user, scene, opening, variables, ordered instructions and tools. Preview the assembled request before saving. A shared preset can be reused across stories. Duplicate one to edit a separate copy.
 - **Retry** keeps the previous answer. Use left and right to switch alternatives. Up and down move between pages, then through history. Use the speaker name to see the transcript and branch from an earlier message. **Enter focus** hides the controls.
@@ -37,4 +39,4 @@ Selected network providers receive the corresponding prompt, images, speech text
 - `pnpm test:e2e retry` exercises a hidden Electron relaunch with Playwright.
 - `pnpm verify:release` includes the desktop, unpacked production build, development server and isolated packaged workflows.
 
-See the [verification guide](docs/verification.md), [engineering decisions](docs/decisions.md) and [phase handoff](docs/handoff.md).
+See the [verification guide](docs/verification.md), [engineering decisions](docs/decisions.md) and [phase handoff](docs/handoff.md). The [model evaluation plan](docs/evaluations.md) outlines the first experiment with speech as a tool.

@@ -2,6 +2,8 @@
 
 Run from the repository root with the Node version in `.nvmrc` and pnpm. The service tests and desktop fixtures need no provider credentials. A first install or package may download dependencies. The development workflow uses a loopback Vite server.
 
+These checks exercise known inputs. The [model evaluation plan](evaluations.md) covers a different question — how often a model produces useful words and actions on its own. The proposed runner starts with speech as a tool. Live evaluations stay separate from the commands below.
+
 ## Choose a check
 
 | Command                             | Evidence                                                                                                                       |

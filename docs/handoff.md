@@ -32,6 +32,14 @@ See [engineering decisions](decisions.md) for the storage, rendering, process an
 
 The [verification guide](verification.md) lists rerun commands. Open `artifacts/review/index.html` after a complete desktop suite for screenshots. The adjacent `measurements.json` identifies the matching trace folders under `artifacts/e2e/`. All evidence is local and ignored by Git.
 
+A clean source export of commit `a412043` also passed the offline frozen install, service tests, production archive inspection and five packaged verification workflows. Its Binaurals ZIP matched the original byte for byte.
+
+## Remaining Phase 4 work
+
+The first plugin milestone is complete. Next is the [Phase 4A core parity audit](core-parity-audit.md), followed by corrections and verification. Phase 5 plugin extraction waits for confidence in the core.
+
+Read [Product direction](product.md) before extending the interface. The observatory still affects every preset. Separating the demo from the app identity remains open. The [evaluation plan](evaluations.md) proposes an independent experiment with `speak` as a native tool. No live model trials or playback protocol changes are part of this handoff.
+
 ## Boundaries and manual checks
 
 - **Live services and devices.** No personal accounts, API credits, microphones or personal media were used. Check a real model and tool continuation, your preferred system or cloud voice, dictation permissions, audio balance and perceived sync on your device. Provider availability varies by account. Other operating systems have not been verified.
