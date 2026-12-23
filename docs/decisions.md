@@ -1,4 +1,6 @@
-# H-next engineering decisions
+# Electron prototype engineering decisions
+
+**Historical record.** This describes the Electron implementation through the first Phase 4 milestone. Use [architecture](architecture.md) for the native target and [roadmap](roadmap.md) for current plans. The [audit](core-parity-audit.md) will evaluate behavioral differences.
 
 ## Phase 1
 

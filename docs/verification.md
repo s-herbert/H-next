@@ -1,4 +1,6 @@
-# Verifying H-next
+# Verifying the Electron prototype
+
+These commands exercise the Electron build and its reference fixtures. Native commands are pending. See [verification architecture](architecture.md#verification-architecture) for the target and [core parity audit](core-parity-audit.md) for the comparison plan.
 
 Run from the repository root with the Node version in `.nvmrc` and pnpm. The service tests and desktop fixtures need no provider credentials. A first install or package may download dependencies. The development workflow uses a loopback Vite server.
 
@@ -26,7 +28,7 @@ These checks exercise known inputs. The [model evaluation plan](evaluations.md) 
 
 | Name           | What the workflow checks                                                                                                                       |
 | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `startup`      | Welcome scene, real profile relaunch, isolation, compact window                                                                                |
+| `startup`      | Welcome scene, disposable profile relaunch, isolation, compact window                                                                          |
 | `provider`     | Temporary loopback HTTP server, model settings, streamed Unicode, socket cancellation, truncated reply and retry after relaunch                |
 | `offline`      | Authored preview, real streaming path, still-scene draw count                                                                                  |
 | `retry`        | Retry, quit, relaunch, swipe to the first answer and inspect the next request                                                                  |

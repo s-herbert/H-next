@@ -2,7 +2,7 @@
 
 **H-next is a presence engine. Think of a FaceTime call with an LLM character.** The character speaks to you where you are, in real time. Live text can carry the whole exchange. Voice, synchronized captions, shared media and tools give the character more ways to be present in your world. A face is optional.
 
-H began as a personal companion app. User-defined prompts and instructions are central. The same WebGL stage and tools can support very different experiences. That flexibility comes from giving the user control over the setup. We don't need to design for every genre.
+H began as a personal companion app. User-defined prompts and instructions are central. The same stage and tools can support very different experiences. That flexibility comes from giving the user control over the setup. We don't need to design for every genre.
 
 ## The conversation is the call
 
@@ -17,7 +17,7 @@ A meditation with a particular coach is one experience. The character, scenario 
 
 **Preserve H’s existing behavior.** Switching models or providers during a call is routine. The same character continues on the active branch with its conversation history. Switch from a local model to a hosted one and back, and the local model picks up with the turns exchanged while the hosted model was active.
 
-H-next currently selects the preset and model independently. Planned core features include version history for presets and prompts, plus automatic selection of the instructions configured for each model. Keep local-only prompt blocks on the device even if a preset is missing or the endpoint changes. Separating character identity from the rest of a preset remains an open question.
+Switching models should feel like continuing the same exchange. Once the user configures instructions for a particular model, they should be able to switch in one step without risking sending local-only instructions to a hosted service.
 
 For any generated reply, including each swipe, the user should be able to see which provider and model answered and inspect the exact preset revision used. Later edits must leave that record intact.
 
@@ -25,8 +25,8 @@ For any generated reply, including each swipe, the user should be able to see wh
 
 **Could someone finish a guided meditation with their eyes closed?** Preserve the tight alignment of voice, captions and actions. If a tone starts early or a pause forces the listener to open a drawer, the interruption matters even when every tool eventually succeeds. Minimize mid-call setup and recovery. Keep stop controls within reach.
 
-Caption timing is a core quality requirement. For synthesized audio, use consumed audio samples as the speech clock, as H does. Verify word alignment and drift over a whole session. Polling an audio element’s `currentTime` is insufficient for the target experience.
+Caption timing is a core quality requirement. Keep the highlighted words aligned with the voice over a whole session, even after pauses or changes in speed. Preserve the expressive typography, transitions and effects of H's WebGL stage, glass controls and chat input, and the audio player and playlist experience. Give setup and editing room when needed, then let the call fill the screen.
 
-Keep the built-in identity independent of any character. The observatory still appears across presets in the current build. Character themes remain an option. Presentation choices must never enable plugins or grant permissions.
+Keep the built-in identity independent of any character. The Electron prototype carries the observatory across presets. Treat its artwork, palette and branding as demo-specific. Character themes remain an option. Presentation choices must never enable plugins or grant permissions.
 
-This direction evolves through use. The [speech experiment](evaluations.md) is one idea to test. See [engineering decisions](decisions.md) and [plugins](plugins.md) for current behavior.
+This direction evolves through use. See [architecture](architecture.md) for the technical contracts and [roadmap](roadmap.md) for planned work and experiments.

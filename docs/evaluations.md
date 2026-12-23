@@ -1,6 +1,6 @@
 # Evaluating model behavior
 
-**Status — planned.** The [Phase 4 build](handoff.md) has deterministic service and desktop tests. It has no live model evaluation runner or `speak` tool. The first experiment leaves production behavior intact.
+**Status — planned after the native baseline.** The [Electron prototype](handoff.md) has deterministic service and desktop tests. It has no live model evaluation runner or `speak` tool. Here “native tool” means a provider's function-calling protocol. The first experiment leaves production behavior intact.
 
 Compare changes across whole conversations, from a single exchange to a guided session with interruptions, without playing each one by hand. Capture enough evidence to revisit a result without another model call. Save hands-on sessions for the questions that need a listener.
 
@@ -8,7 +8,7 @@ Compare changes across whole conversations, from a single exchange to a guided s
 
 **Can an inexpensive model use speech as an action and produce a natural sequence of things to say and do?** Test `speak` in earnest against the current behavior first. Defer inline markers, phrase matching, structured segment envelopes and before/after arguments. Reopen an alternative only for a specific failure the experiment uncovers.
 
-Today a deferred effect waits for the associated speech batch. That prevents a light from going out while the listener is still waiting for the words “Let me turn off the lights.” It also puts “Better?” too early if both lines are in that batch.
+The [baseline policy](architecture.md#session-and-effect-ordering) defers effects until the associated speech finishes. That keeps the lights on until the listener hears “Let me turn off the lights.” It also puts “Better?” too early if both lines are in that batch.
 
 Offer a host-owned native tool `speak({text})` alongside the available actions. Give it one required, nonblank text argument. Try this initial instruction.
 
@@ -32,7 +32,7 @@ Run a second kind of case where the next words require **new information**. For 
 2. **Run a pair.** Hold model, scenario, persona, tool availability, sampling settings and limits fixed. Vary only the behavior under study and the instructions or schemas it requires. The control uses ordinary text and today's deferred effects. Check each format separately. Judge both versions against the same user intent. Change one prompt or model variable at a time in follow-ups.
 3. **Capture the proposal before repairing it.** Save the model's text and native calls, argument fragments, IDs, indices, completion status and timings. Compare the provider output, adapter interpretation and host execution side by side. A fallback can rescue the conversation while the original attempt still counts as a miss.
 4. **Replay offline.** Feed the saved events to a simulated clock, speech backend and tools. Vary synthesis delay, cancellation, outcome and stream fragmentation without paying for another generation. If the next line depends on a changed result, stop replay there unless a matching continuation was recorded. Never reuse an answer from the wrong branch.
-5. **Review a diff.** Show paired transcripts and timelines with the exact point of divergence. Group by scenario and model, surface regressions and show a small random sample of successes. Blind the reviewer to variant names and shuffle presentation order for subjective comparisons. Turn reproducible host defects into [offline regressions](verification.md).
+5. **Review a diff.** Show paired transcripts and timelines with the exact point of divergence. Group by scenario and model, surface regressions and show a small random sample of successes. Blind the reviewer to variant names and shuffle presentation order for subjective comparisons. Turn reproducible host defects into [offline regressions](architecture.md#verification-architecture).
 
 Keep case definitions, model adapters, simulated services, scorers and report generation independent. The same runner should support later work on tool selection, prompt presets or contextual continuity by swapping cases and scoring rules.
 
@@ -80,9 +80,12 @@ For the same recordings, test interruption before an effect, failed speech, disa
 
 Keep the current default while testing. A single unintended effect warrants investigation even if average scores are high. Favor `speak` only where it improves placement and conversational quality with acceptable delay and cost. If it struggles, isolate whether the cause is prompting, model capability, provider ordering or host scheduling. Document the next change and rerun the same cases. Record the decision separately for each model tested.
 
-## Where the experiment meets H-next
+## Implementation context
 
-- Reuse the [model interface](../src/main/generation/types.ts), [provider adapters](../src/main/providers/model.ts) and [test services](../test/services.ts). Start headless. Keep the experiment outside the shipping plugin registry. Limit execution to explicit fixture handlers.
+- Use the [native controller and simulated services](architecture.md#verification-architecture) headlessly. Keep the experiment outside the shipping plugin registry. Limit execution to explicit fixture handlers. The Electron [model interface](../src/main/generation/types.ts), [provider adapters](../src/main/providers/model.ts) and [test services](../test/services.ts) are reference material.
+
+The following Electron observations suggest cases for the native runner.
+
 - Measure when a complete, validated utterance first becomes available. The current [stream decoder](../src/main/providers/decode.ts) can emit text while collecting tool calls until the response ends. Even perfect ordering could cost a long wait for the first word.
 - Check whether the provider supports multiple calls to the same tool and supplies an unambiguous order. The current [collector](../src/main/providers/collector.ts) groups by index and iterates in first-seen order. Test interleaved fragments and out-of-order indices. Treat ambiguous ordering as unsupported for timed effects. Evaluate successive single calls within the same `speak` design if needed, and measure the extra round trips.
 - [Turns](../src/main/generation/turns.ts) currently assigns calls the end offset of a round, can run immediate tools first, and normally continues after a tool-only response. Simply registering `speak` would risk extra turns and misplaced effects. In the experiment, a completed utterance can finish a turn. When continuing, account for each call ID exactly once, including suppressed lines. Bound all rounds.
