@@ -1,6 +1,6 @@
 # Evaluating model behavior
 
-**Status — planned after the native baseline.** The [Electron prototype](handoff.md) has deterministic service and desktop tests. It has no live model evaluation runner or `speak` tool. Here “native tool” means a provider's function-calling protocol. The first experiment leaves production behavior intact.
+**Status — planned after the native baseline.** The Electron prototype has deterministic service and desktop tests. It has no live model evaluation runner or `speak` tool. Here “native tool” means a provider's function-calling protocol. The first experiment leaves production behavior intact.
 
 Compare changes across whole conversations, from a single exchange to a guided session with interruptions, without playing each one by hand. Capture enough evidence to revisit a result without another model call. Save hands-on sessions for the questions that need a listener.
 
@@ -82,13 +82,13 @@ Keep the current default while testing. A single unintended effect warrants inve
 
 ## Implementation context
 
-- Use the [native controller and simulated services](architecture.md#verification-architecture) headlessly. Keep the experiment outside the shipping plugin registry. Limit execution to explicit fixture handlers. The Electron [model interface](../src/main/generation/types.ts), [provider adapters](../src/main/providers/model.ts) and [test services](../test/services.ts) are reference material.
+- Use the [native controller and simulated services](architecture.md#verification-architecture) headlessly. Keep the experiment outside the shipping plugin registry. Limit execution to explicit fixture handlers.
 
 The following Electron observations suggest cases for the native runner.
 
-- Measure when a complete, validated utterance first becomes available. The current [stream decoder](../src/main/providers/decode.ts) can emit text while collecting tool calls until the response ends. Even perfect ordering could cost a long wait for the first word.
-- Check whether the provider supports multiple calls to the same tool and supplies an unambiguous order. The current [collector](../src/main/providers/collector.ts) groups by index and iterates in first-seen order. Test interleaved fragments and out-of-order indices. Treat ambiguous ordering as unsupported for timed effects. Evaluate successive single calls within the same `speak` design if needed, and measure the extra round trips.
-- [Turns](../src/main/generation/turns.ts) currently assigns calls the end offset of a round, can run immediate tools first, and normally continues after a tool-only response. Simply registering `speak` would risk extra turns and misplaced effects. In the experiment, a completed utterance can finish a turn. When continuing, account for each call ID exactly once, including suppressed lines. Bound all rounds.
+- Measure when a complete, validated utterance first becomes available. The prototype stream decoder could emit text while collecting tool calls until the response ends. Even perfect ordering could cost a long wait for the first word.
+- Check whether the provider supports multiple calls to the same tool and supplies an unambiguous order. The prototype collector grouped by index and iterated in first-seen order. Test interleaved fragments and out-of-order indices. Treat ambiguous ordering as unsupported for timed effects. Evaluate successive single calls within the same `speak` design if needed, and measure the extra round trips.
+- The prototype assigned calls the end offset of a round, could run immediate tools first, and normally continued after a tool-only response. Simply registering `speak` would risk extra turns and misplaced effects. In the experiment, a completed utterance can finish a turn. When continuing, account for each call ID exactly once, including suppressed lines. Bound all rounds.
 - Keep a single readable assistant turn across calls. Project delivered speech into live text, captions and history once, including text-only use. Retain the ordered action record separately. Test the next provider request, branch switching, reopening and export for missing or doubled dialogue.
 
 ## Reproduction and cost controls

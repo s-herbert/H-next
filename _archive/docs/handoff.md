@@ -1,6 +1,6 @@
 # Electron prototype handoff
 
-**Historical record · 20 December 2026.** This is the first Phase 4 build. The [roadmap](roadmap.md) supersedes its execution order. All builds, profiles and measurements below refer to Electron.
+**Historical record · 20 December 2026.** This is the first Phase 4 build. The [roadmap](../../docs/roadmap.md) supersedes its execution order. All builds, profiles and measurements below refer to Electron.
 
 H-next is an independent desktop app. H remains usable in its original checkout. There is no shared profile, automatic migration or Git remote.
 
@@ -38,9 +38,9 @@ A clean source export of commit `a412043` also passed the offline frozen install
 
 ## Open at handoff
 
-The first plugin milestone left the [core parity audit](core-parity-audit.md), corrections and verification outstanding. See [architecture](architecture.md) for the replacement design.
+The first plugin milestone left the [core parity audit](../../docs/core-parity-audit.md), corrections and verification outstanding. See [architecture](../../docs/architecture.md) for the replacement design.
 
-Read [Product direction](product.md) before extending the interface. The observatory still affects every preset. Separating the demo from the app identity remains open. The [evaluation plan](evaluations.md) proposes an independent experiment with `speak` as a native tool. No live model trials or playback protocol changes are part of this handoff.
+Read [Product direction](../../docs/product.md) before extending the interface. The observatory still affects every preset. Separating the demo from the app identity remains open. The [evaluation plan](../../docs/evaluations.md) proposes an independent experiment with `speak` as a native tool. No live model trials or playback protocol changes are part of this handoff.
 
 ## Boundaries and manual checks
 

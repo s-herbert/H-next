@@ -1,14 +1,8 @@
-node_modules
-out
-.verification
-artifacts
-dist
+/target/
 *.log
-*.tsbuildinfo
 .DS_Store
 .env*
 *.db*
 *.sqlite*
 *.pem
 *.key
-coverage

@@ -1,6 +1,6 @@
 # Electron prototype plugin SDK v1
 
-**Prototype reference only.** These installation steps, packages and code examples work with Electron. See [native plugin architecture](architecture.md#plugin-architecture) for the replacement contract. No native SDK is available yet.
+**Prototype reference only.** These installation steps, packages and code examples work with Electron. See [native plugin architecture](../../docs/architecture.md#plugin-architecture) for the replacement contract. No native SDK is available yet.
 
 ## Try Binaurals
 

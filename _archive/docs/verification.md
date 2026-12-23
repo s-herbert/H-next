@@ -1,10 +1,10 @@
 # Verifying the Electron prototype
 
-These commands exercise the Electron build and its reference fixtures. Native commands are pending. See [verification architecture](architecture.md#verification-architecture) for the target and [core parity audit](core-parity-audit.md) for the comparison plan.
+**Historical reference only.** These commands apply to the retired H-next prototype. The [H audit](../../docs/core-parity-audit.md) and [native verification plan](../../docs/architecture.md#verification-architecture) are independent of this harness.
 
 Run from the repository root with the Node version in `.nvmrc` and pnpm. The service tests and desktop fixtures need no provider credentials. A first install or package may download dependencies. The development workflow uses a loopback Vite server.
 
-These checks exercise known inputs. The [model evaluation plan](evaluations.md) covers a different question — how often a model produces useful words and actions on its own. The proposed runner starts with speech as a tool. Live evaluations stay separate from the commands below.
+These checks exercise known inputs. The [model evaluation plan](../../docs/evaluations.md) covers a different question — how often a model produces useful words and actions on its own. The proposed runner starts with speech as a tool. Live evaluations stay separate from the commands below.
 
 ## Choose a check
 
@@ -46,7 +46,7 @@ These checks exercise known inputs. The [model evaluation plan](evaluations.md) 
 
 `scripts/session.mjs` creates a unique temporary profile, verifies its marker and location, and checks that every launched window stays hidden and unfocusable. Test audio is muted at output. The verification build uses synthetic speech, scripted providers or the offline preview. The provider workflow permits a keyless POST only to the temporary server’s exact Chat Completions route on the loopback interface. It blocks outbound renderer traffic and disables the key store and microphone. The production bundle excludes the verification switches. `scripts/check-release.mjs` inspects the production ASAR and shipped plugin bytes without opening the production profile.
 
-`window.__hn` exposes read-only observations of text, the WebGL stage, cues, decks and plugin audio. `window.presence.diagnostics()` reports model requests, offered tools and host counts. Drive UI actions through Playwright, then inspect the visible outcome and underlying state. The [local skill](../.agents/skills/h-next-verify/SKILL.md) summarizes the entry points.
+`window.__hn` exposes read-only observations of text, the WebGL stage, cues, decks and plugin audio. `window.presence.diagnostics()` reports model requests, offered tools and host counts. Drive UI actions through Playwright, then inspect the visible outcome and underlying state.
 
 A complete `pnpm test:e2e` run generates `artifacts/review/index.html`. The gallery contains full-size screenshots, and `measurements.json` maps workflow names to the evidence directories and records stereo and video samples. Named reruns leave this gallery untouched.
 
