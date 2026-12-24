@@ -1,8 +1,10 @@
 # Evaluating model behavior
 
-**Status — planned after the native baseline.** The Electron prototype has deterministic service and desktop tests. It has no live model evaluation runner or `speak` tool. Here “native tool” means a provider's function-calling protocol. The first experiment leaves production behavior intact.
+**Ordered `speak({text})` calls are the likely primary format.** Exercise the ordering in native offline tests now. Run the live model comparison after the baseline. Here “native tool” means a provider’s function-calling protocol.
 
 Compare changes across whole conversations, from a single exchange to a guided session with interruptions, without playing each one by hand. Capture enough evidence to revisit a result without another model call. Save hands-on sessions for the questions that need a listener.
+
+Keep ideas for future comparisons in the [scenario backlog](../evals/scenarios.md). This plan covers the first pilot, the evaluation method and the controls for live runs.
 
 ## First question
 
@@ -22,7 +24,7 @@ lights_off({})
 speak({text: "Better?"})
 ```
 
-The light is a fixture. No hardware or new plugin is needed. Validate complete calls before scheduling them. Receiving a tool call never triggers an immediate physical effect in this trial. The model chooses where the action belongs. The host finishes the first utterance before requesting the change. Release the question when the fixture confirms the light is off. If the request fails or the state is unknown, discard the dependent line and return the actual outcome to the model. Record that the line was skipped.
+[The offline Rust tests](../crates/call/tests/turns.rs) cover this sequence, including cancellation and a recovery request. The light is a fixture. No hardware or new plugin is needed. Validate complete calls before scheduling them. Receiving a tool call never triggers an immediate physical effect in this trial. The model chooses where the action belongs. The host finishes the first utterance before requesting the change. Release the question when the fixture confirms the light is off. If the request fails or the state is unknown, discard the dependent line and return the actual outcome to the model. Record that the line was skipped.
 
 Run a second kind of case where the next words require **new information**. For “What was that track?”, vary the lookup result after the request. Expect the model to stop at the lookup, then use the returned title or acknowledge a failure. Count a guessed title as a failure even if the host catches it.
 

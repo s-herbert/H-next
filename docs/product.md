@@ -6,6 +6,8 @@ H began as a personal companion app. User-defined prompts and instructions are c
 
 ## The conversation is the call
 
+Show **one pair at a time** on the stage. The assistant reply takes the space, with a truncated preview of the user message it answers. Scroll through pairs. Swipe between alternatives at the same depth. A jump to a historical message keeps later pairs available for scrolling.
+
 A meditation with a particular coach is one experience. The character, scenario and tools together shape that call. Starting another conversation with the same character gives it a separate history. Let the user bring something across explicitly. Switching conversations alone tells the character nothing about the other call.
 
 - **Speak directly.** In ordinary conversation, use words someone would actually say. Leave out emotes, stage directions and narration. A guided visualization can be exactly what the listener asked for. Keep this a default the user can change through prompts.
@@ -24,6 +26,8 @@ For any generated reply, including each swipe, the user should be able to see wh
 ## Protect the flow
 
 **Could someone finish a guided meditation with their eyes closed?** Preserve the tight alignment of voice, captions and actions. If a tone starts early or a pause forces the listener to open a drawer, the interruption matters even when every tool eventually succeeds. Minimize mid-call setup and recovery. Keep stop controls within reach.
+
+The character speaks at a natural pace even with voice playback off. Captions carry the timing, and actions wait for the words that introduce them. Pause freezes the whole experience mid-sentence, including media, tones and pending actions. Resume picks up where you left off. Pausing a single source, such as the video, leaves the rest of the call running.
 
 Caption timing is a core quality requirement. Keep the highlighted words aligned with the voice over a whole session, even after pauses or changes in speed. Preserve the expressive typography, transitions and effects of H's WebGL stage, glass controls and chat input, and the audio player and playlist experience. Give setup and editing room when needed, then let the call fill the screen.
 

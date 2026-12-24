@@ -12,8 +12,10 @@ Build H-next from scratch in Rust. Use `../H` as the behavioral reference. The H
 
 Think of a live call with an LLM character. Preserve user-defined prompts, conversation-scoped history across model changes and the timing of speech, captions and tools. Minimize mid-call setup. Keep the app identity independent of the character. Mara and the observatory are demo content.
 
-For existing features, read the corresponding implementation and tests in `../H`. Preserve or improve the behavior people rely on. Document meaningful differences, rationale, gains, losses and evidence in the [core parity audit](docs/core-parity-audit.md). Reuse mature logic and synthetic scenarios where they fit. H remains independently usable under a major feature freeze.
+Follow [behavioral discovery](docs/behavioral-discovery.md) for the autonomous run. Continue from 4A discovery directly into 4B implementation without waiting for user review. For existing features, read the corresponding implementation and tests in `../H`. Preserve or improve the behavior people rely on. Log unresolved defining choices, leave both paths open and continue independent work. After implementation, verify differences and their impact in the [core parity audit](docs/core-parity-audit.md). Reuse mature logic and synthetic scenarios where they fit. H remains independently usable under a major feature freeze.
 
 Grow the SDK only for real plugins. Record assumptions that materially constrain future choices, their consequences and the cost of changing them in the architecture. Keep speculative ideas on the roadmap.
+
+From WSL use `git.exe` and `cargo.exe` for the Windows checkout. See [Windows development](README.md#windows-development) for the isolated dependency check.
 
 Follow the [native verification plan](docs/architecture.md#verification-architecture). Use isolated synthetic profiles and hidden, muted, unfocusable desktop checks. Ordinary launches open a personal profile.

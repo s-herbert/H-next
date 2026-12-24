@@ -1,0 +1,21 @@
+//! Desktop host. Tests and the scratch example use disposable profiles.
+mod dictation;
+mod editor;
+mod eleven;
+mod files;
+mod host;
+mod output;
+mod picture;
+#[cfg(feature = "media")]
+mod player;
+mod plugins;
+mod profile;
+mod provider;
+pub mod scratch;
+mod secrets;
+mod timing;
+mod tools;
+mod voice;
+mod window;
+pub use window::run;
+pub use window::run_scratch;

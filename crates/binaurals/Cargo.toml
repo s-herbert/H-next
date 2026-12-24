@@ -1,0 +1,9 @@
+[package]
+name = "h-binaurals"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+h-sdk = { path = "../sdk" }
+serde_json = "1"

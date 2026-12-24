@@ -1,0 +1,3 @@
+[workspace]
+resolver = "3"
+members = ["crates/sdk", "crates/binaurals", "crates/call", "crates/stage", "crates/desktop", "tools/native-smoke"]

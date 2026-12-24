@@ -1,0 +1,20 @@
+[package]
+name = "h-stage"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+media = ["dep:ffmpeg-sys-next"]
+
+[dependencies]
+unicode-segmentation = "1"
+iced_graphics = {version="0.14",features=["fira-sans"]}
+iced_wgpu = "0.14"
+ffmpeg-sys-next = { version = "9.1", optional = true, default-features = false, features = ["avformat", "swresample", "swscale"] }
+
+[dev-dependencies]
+h-call = {path = "../call"}
+tempfile = "3"
+pollster = "1"
+serde_json = "1"

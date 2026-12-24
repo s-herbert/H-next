@@ -1,0 +1,44 @@
+[package]
+name = "h-desktop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+media = ["h-stage/media"]
+
+[dependencies]
+accesskit="0.25"
+accesskit_winit={version="0.34",default-features=false,features=["rwh_06"]}
+h-sdk = {path="../sdk"}
+h-call = { path = "../call" }
+iced_wgpu = {version="0.14",features=["image"]}
+image={version="0.25",default-features=false,features=["png","jpeg","gif","webp","bmp"]}
+iced_winit = "0.14"
+iced_tiny_skia = {version="0.14",default-features=false}
+softbuffer = {version="0.4",default-features=false}
+tiny-skia = {version="0.11",default-features=false}
+bytemuck = "1"
+iced_widget = {version="0.14",features=["wgpu","image"]}
+pollster = "1"
+tempfile = "3"
+serde_json = "1"
+tokio = {version="1",features=["rt-multi-thread","net","time","sync","macros","process","io-util"]}
+reqwest = {version="0.13",default-features=false,features=["json","native-tls","multipart"]}
+tokio-tungstenite = { version="0.30",default-features=false,features=["handshake","native-tls","connect"] }
+futures-util = {version="0.3",features=["sink"]}
+h-stage = {path="../stage"}
+cpal = "0.18"
+rtrb = "0.3"
+serde = {version="1",features=["derive"]}
+base64 = "0.23"
+zeroize = "1"
+sha2 = "0.11"
+unicode-segmentation = "1"
+
+[target.'cfg(windows)'.dependencies]
+clipboard-win = "5.5"
+windows-sys = {version="0.61",features=["Win32_Foundation","Win32_System_Threading","Win32_UI_Controls_Dialogs","Win32_Security_Credentials","Win32_UI_WindowsAndMessaging","Win32_UI_Input_KeyboardAndMouse"]}
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus","Win32_System_WindowsProgramming"] }

@@ -1,0 +1,16 @@
+[package]
+name = "h-call"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+unicode-segmentation = "1"
+regex = "1"
+aho-corasick = "1"
+base64 = "0.23"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = { version = "2", features = ["serde"] }
+rusqlite = { version = "0.44", features = ["bundled", "backup", "hooks"] }
+tempfile = "3"
