@@ -1,6 +1,6 @@
 //! Only the ordinary launcher resolves user paths and enables the OS vault.
 //! Tests always inject a root and an in-memory key store.
-use crate::scratch::stamp;
+use crate::timing::stamp;
 use h_call::store::{Error, Reader, Result, Store};
 use std::{
     fs,

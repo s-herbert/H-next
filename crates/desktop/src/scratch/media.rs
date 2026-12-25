@@ -236,7 +236,10 @@ impl Scratch {
                 self.db.run(move |h| h.allow_frame(call, epoch, route))?;
                 self.state.media = self.db.snapshot().media;
             }
-            Unshare => p.attached = None,
+            Unshare => {
+                p.attached = None;
+                self.active.preview = Default::default();
+            }
             Cinema => {
                 p.cinema = !p.cinema;
                 p.open = false;
@@ -265,6 +268,7 @@ impl Scratch {
                 let call = self.active.call;
                 self.db.run(move |h| h.valid_frame(call, epoch))?;
                 self.media.attached = Some((epoch, pts, data));
+                self.active.preview = Default::default();
                 self.active.status =
                     "Video frame ready. Send attaches it to this conversation.".into();
                 self.media.open = false;

@@ -1044,20 +1044,18 @@ impl Scratch {
             Share => {
                 let mut doc = self.active.doc();
                 let selected = self.active.draft.selected();
-                let at = doc
-                    .blocks
-                    .iter()
-                    .position(|b| b.id == selected)
-                    .ok_or(Error::Invalid("Select a prompt"))?;
-                let mut block = doc.blocks[at].clone();
-                doc.blocks[at] = self.db.run(move |h| {
-                    h.db.publish_prompt(&mut block)?;
-                    Ok(block)
+                let doc = self.db.run(move |h| {
+                    h.db.publish_prompt(&mut doc, selected)?;
+                    Ok(doc)
                 })?;
+                self.active.status = if doc.local_only {
+                    "Published for local inference only, including all variants. Save this preset to pin it."
+                } else {
+                    "Published shared prompt. Save this preset to pin it."
+                }.into();
                 self.active
                     .draft
                     .open(doc, Some(selected), self.active.draft.variant());
-                self.active.status = "Published shared prompt. Save this preset to pin it.".into();
                 self.refresh_prompts(false)?;
             }
             Link(pin) => {
@@ -1177,19 +1175,18 @@ impl Scratch {
             move |cancel| {
                 let parts = db.preview_draft(call, tip, &doc, &live, pending, cancel.clone())?;
                 let cancelled = || cancel.load(std::sync::atomic::Ordering::Acquire);
+                let files = |count: usize| match count {
+                    0 => String::new(),
+                    1 if text_only => "  [1 attachment label only]".into(),
+                    _ if text_only => format!("  [{count} attachment labels only]"),
+                    _ => format!("  [{count} attached]"),
+                };
                 let report = parts
                     .iter()
                     .map(|p| {
                         if cancelled() {
                             return Err(Error::Cancelled);
                         }
-                        let files = if p.attachments.is_empty() {
-                            String::new()
-                        } else if text_only {
-                            format!("  [{} attachment labels only]", p.attachments.len())
-                        } else {
-                            format!("  [{} attached]", p.attachments.len())
-                        };
                         let adjust = |v: &str| -> Result<String> {
                             if let Some(rule) = &outgoing
                                 && !v.is_empty()
@@ -1199,13 +1196,21 @@ impl Scratch {
                                 Ok(v.to_owned())
                             }
                         };
-                        let mut row = format!("{}{}   ", p.role.label(), files);
+                        let mut row =
+                            format!("{}{}   ", p.role.label(), files(p.attachments.len()));
                         if p.rounds.is_empty() {
                             row.push_str(&adjust(&p.text)?);
                         }
                         for r in &p.rounds {
                             if let Some(input) = &r.steer {
-                                row.push_str(&format!("\n  User steer   {}", adjust(input)?));
+                                row.push_str(&format!(
+                                    "\n  User steer{}   {}",
+                                    files(r.attachments.len()),
+                                    adjust(input)?
+                                ));
+                                if !r.text.is_empty() {
+                                    row.push_str("\n  Assistant   ");
+                                }
                             }
                             if !r.text.is_empty() {
                                 row.push_str(&adjust(&r.text)?);
@@ -1322,7 +1327,16 @@ fn branch_times_only_load_for_the_visible_variables_panel() -> Result<()> {
                 stamp: 121_000,
             },
         )?;
-        h.db.append(call,Line{role:Role::Assistant, text:"Welcome back", name:"Fixture",speaker:None,stamp:122_000})
+        h.db.append(
+            call,
+            Line {
+                role: Role::Assistant,
+                text: "Welcome back",
+                name: "Fixture",
+                speaker: None,
+                stamp: 122_000,
+            },
+        )
     })?;
     app.refresh(last)?;
     app.handle(Input::Setup)?;

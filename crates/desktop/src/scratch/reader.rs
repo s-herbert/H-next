@@ -220,7 +220,11 @@ impl Reader {
         if app.state.active.is_some() {
             nodes.push((STOP, control("Stop turn")))
         }
-        if pane == Pane::Call {
+        if let Some(status) = app.state.storage_status() {
+            let mut notice = label(status);
+            notice.set_live(Live::Polite);
+            nodes.push((NOTICE, notice));
+        } else if pane == Pane::Call {
             nodes.push((NOTICE, label(&view.status)))
         }
         root.set_children(

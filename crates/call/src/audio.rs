@@ -129,6 +129,11 @@ impl Pair {
             }
             self.remaining -= 1;
         }
+        self.coast(frame, rate);
+    }
+    /// Continue the carrier during a pause fade without advancing a
+    /// pending retune or normal stop. The caller owns the pause gain.
+    pub fn coast(&mut self, frame: &mut [f32; 2], rate: u32) {
         for (i, out) in frame.iter_mut().enumerate() {
             *out += (self.gain * (self.phase[i] * std::f64::consts::TAU).sin()) as f32;
             self.phase[i] = (self.phase[i] + self.hz[i] / rate as f64).fract();
@@ -136,8 +141,55 @@ impl Pair {
     }
 }
 
+/// Stereo-linked sample peak protection. Below the knee the dry mix is
+/// unchanged. Above it the gain rolls off smoothly toward a ceiling
+/// about 1 dB below full scale. No lookahead or extra device frames.
+pub struct PeakLimiter {
+    gain: f32,
+    hold_frames: u32,
+    hold: u32,
+    step: f32,
+}
+impl PeakLimiter {
+    pub fn new(rate: u32) -> Self {
+        Self {
+            gain: 1.,
+            hold_frames: rate / 100,
+            hold: 0,
+            step: 10. / rate.max(1) as f32,
+        }
+    }
+    pub fn process(&mut self, mix: [f32; 2]) -> [f32; 2] {
+        const KNEE: f32 = 0.75;
+        const ROOM: f32 = 0.89 - KNEE;
+        if !mix[0].is_finite() || !mix[1].is_finite() {
+            return [0.; 2];
+        }
+        let peak = mix[0].abs().max(mix[1].abs());
+        let limit = if peak <= KNEE {
+            1.
+        } else {
+            let over = peak - KNEE;
+            (KNEE + ROOM * (over / (over + ROOM))) / peak
+        };
+        // Catch an onset on the same sample. Hold for 10 ms across
+        // cycles and release over at most 100 ms instead of following
+        // individual zero crossings or varying the balance between ears.
+        if limit < 1. && limit <= self.gain {
+            self.gain = limit;
+            self.hold = self.hold_frames;
+        } else if self.hold != 0 {
+            self.hold -= 1;
+        } else {
+            self.gain = (self.gain + self.step).min(limit);
+        }
+        mix.map(|sample| sample * self.gain)
+    }
+}
+
 pub struct Mixer {
     rate: u32,
+    limiter: PeakLimiter,
     output: u64,
     pub pair: Pair,
     pub paused: bool,
@@ -149,6 +201,7 @@ impl Mixer {
         Self {
             rate,
             output: 0,
+            limiter: PeakLimiter::new(rate),
             pair: Pair::default(),
             paused: false,
             muted: false,
@@ -191,9 +244,7 @@ impl Mixer {
         self.output += out.len() as u64;
         for frame in out {
             self.pair.mix(frame, self.rate);
-            for sample in frame {
-                *sample = sample.clamp(-1., 1.)
-            }
+            *frame = self.limiter.process(*frame);
         }
         span
     }

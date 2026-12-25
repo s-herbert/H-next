@@ -1,3 +1,4 @@
+use crate::timing::stamp;
 use crate::{
     editor::Draft,
     host::{Host, Snapshot},
@@ -8,7 +9,6 @@ use iced_wgpu::{
     core::{Element, Length::Fill, Theme},
 };
 use iced_widget::{button, column, container, row, scrollable, text, text_editor, text_input};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(test)]
 use std::time::Instant;
@@ -207,12 +207,6 @@ struct CallView {
     index: usize,
     card: Card,
 }
-pub(crate) fn stamp() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
-}
 fn document(s: &str, history_first: bool) -> Preset {
     let mut blocks = vec![
         Block::new(
@@ -240,11 +234,6 @@ fn document(s: &str, history_first: bool) -> Preset {
         blocks,
         ..Default::default()
     }
-}
-pub(crate) fn live() -> Observations {
-    let mut o = Observations::default();
-    o.values.insert("user".into(), "You".into());
-    o
 }
 impl Scratch {
     #[cfg(test)]
@@ -348,28 +337,48 @@ impl Scratch {
         }
         self.cancel_mic();
     }
-    fn switch_to(&mut self, next: CallView) -> Result<()> {
+    // Save the departing call first. If a draft or playlist write fails,
+    // the sidequest and its review must still belong to the same view.
+    fn prepare_switch<T: Send + 'static>(
+        &mut self,
+        commit: impl FnOnce(&mut Store) -> Result<T> + Send + 'static,
+    ) -> Result<(usize, T)> {
         self.forget_find();
         self.reset_call_controls();
-        let leave = (|| -> Result<usize> {
+        let leave = (|| {
             if let Some(draft) = self.db.run(|h| h.leave())? {
                 self.restore(draft);
             }
             let id = self.active.call;
             let draft = self.active.composer.text();
             self.db.run(move |h| {
-                h.db.save_composer(id, &draft)?;
-                h.db.composer_file_count(id)
+                h.save_composer(id, &draft)?;
+                let saved = h.db.composer_file_count(id)?;
+                Ok((saved, commit(&mut h.db)?))
             })
         })();
         self.state = self.db.snapshot();
-        let saved = match leave {
-            Ok(n) => n,
+        leave
+    }
+    fn switch_to(&mut self, next: CallView) -> Result<()> {
+        self.switch_with(next, |_| Ok(()))
+    }
+    fn switch_with(
+        &mut self,
+        next: CallView,
+        commit: impl FnOnce(&mut Store) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let saved = match self.prepare_switch(commit) {
+            Ok((n, ())) => n,
             Err(e) => {
                 self.parked.insert(next.call, next.park(0));
                 return Err(e);
             }
         };
+        self.install_view(next, saved)
+    }
+    fn install_view(&mut self, next: CallView, saved: usize) -> Result<()> {
+        self.active.review = None;
         let old = std::mem::replace(&mut self.active, next);
         self.parked.insert(old.call, old.park(saved));
         self.load_call()
@@ -383,10 +392,13 @@ impl Scratch {
         self.refresh_hints()?;
         self.load()
     }
-    fn select_pair(&mut self) -> Result<()> {
-        if let Some(pair) = self.active.deck.get(self.active.index) {
+    fn select_pair(&mut self, index: usize) -> Result<()> {
+        if let Some(pair) = self.active.deck.get(index) {
             self.db.select(self.active.call, pair.assistant)?;
         }
+        // The index is also the command target for Edit, Retry and Replay.
+        // Keep it on the visible reply if the selection write fails.
+        self.active.index = index;
         self.load()
     }
     fn clear_hit(&mut self) {
@@ -431,6 +443,23 @@ impl Scratch {
         let call = self.active.call;
         let hit = self.active.hit;
         let query = hit.map(|_| self.active.query.clone()).unwrap_or_default();
+        let pending = self
+            .state
+            .unsaved_reply
+            .as_ref()
+            .filter(|(id, _)| pair.is_some_and(|p| p.assistant == *id));
+        // Stop must be able to flush the visible line without a disk read.
+        // After paging, load this pair's user preview and swipe IDs before
+        // overlaying the newer reply on the older SQLite row.
+        let visible = &mut self.active.card;
+        if let Some((id, prefix)) = pending
+            && visible.alternatives.get(visible.position) == Some(id)
+            && visible.anchor.is_none()
+        {
+            visible.deliver(None, prefix);
+            return Ok(());
+        }
+        let pending = pending.map(|(_, text)| text.clone());
         self.active.card = self.db.run(move |h| {
             let mut card = Card::default();
             if let Some(id) = h.db.selected(call)?
@@ -457,7 +486,13 @@ impl Scratch {
                     (hit == Some(id)).then_some(query.as_str()),
                 )?;
             }
-            let answer = h.db.message(pair.assistant)?.text;
+            let (answer, probe) = match pending {
+                Some(text) => (text.to_string(), None),
+                None => (
+                    h.db.message(pair.assistant)?.text,
+                    h.cache_probe(pair.assistant),
+                ),
+            };
             let alternatives = h.db.swipes(pair.assistant)?;
             let position = alternatives
                 .iter()
@@ -473,7 +508,7 @@ impl Scratch {
                     })
                     .unwrap_or_default();
             Ok(Card {
-                probe: h.cache_probe(pair.assistant),
+                probe,
                 answer,
                 label,
                 alternatives,
@@ -637,7 +672,11 @@ impl Scratch {
         self.dictated = Default::default();
     }
     fn poll(&mut self) -> Result<()> {
-        self.flush_composer()?;
+        // A profile write must not prevent delivery, Stop, or a pending
+        // editor update from reaching this window.
+        if self.flush_composer().is_err() {
+            self.active.status = "Draft unsaved. Retrying.".into();
+        }
         #[cfg(feature = "media")]
         self.poll_media()?;
         if let Some(mic) = &self.mic {
@@ -680,7 +719,10 @@ impl Scratch {
         }
         self.poll_map()?;
         if let Some(r) = &mut self.active.review {
-            return r.poll(&self.db);
+            // Keep the reviewed message stable while retries update the footer.
+            let result = r.poll(&self.db);
+            self.db.refresh_storage(&mut self.state);
+            return result;
         }
         let before = std::mem::replace(&mut self.state, self.db.snapshot());
         if before.plugin.activation != self.state.plugin.activation
@@ -711,12 +753,29 @@ impl Scratch {
         {
             self.refresh(id)?;
         }
+        if before.status != self.state.status && !self.state.status.is_empty() {
+            self.active.status.clone_from(&self.state.status);
+        }
         if before.active != self.state.active
+            || (before.unsaved_reply.is_some() && self.state.unsaved_reply.is_none())
             || before.replay != self.state.replay
             || before.checking_voice != self.state.checking_voice
         {
-            self.active.status = self.state.status.clone();
+            self.active.status = if !self.state.status.is_empty() {
+                self.state.status.clone()
+            } else if self.state.checking_voice {
+                "Testing the saved voice".into()
+            } else if before.checking_voice {
+                "Voice test ended".into()
+            } else {
+                String::new()
+            };
             self.load()?;
+        }
+        if let Some(notice) = self.state.notice
+            && before.notice != self.state.notice
+        {
+            self.active.status = notice.to_owned()
         }
         if let Some(pair) = self.active.deck.get(self.active.index)
             && self.state.presenting() == Some(pair.assistant)
@@ -970,11 +1029,10 @@ impl Scratch {
                     .saturating_add_signed(delta)
                     .min(self.active.deck.len().saturating_sub(1));
                 if delta == 0 && self.active.card.anchor.is_some() {
-                    self.select_pair()?;
+                    self.select_pair(index)?;
                 } else if index != self.active.index {
                     let from = self.active.deck[self.active.index].assistant;
-                    self.active.index = index;
-                    self.select_pair()?;
+                    self.select_pair(index)?;
                     self.active.card.movement = Some(deck::Move {
                         from,
                         swipe: false,
@@ -1123,6 +1181,10 @@ impl Scratch {
         Ok(())
     }
 
+    fn panel_status(&self) -> &str {
+        self.state.storage_status().unwrap_or(&self.active.status)
+    }
+
     pub fn view(&self) -> Element<'_, Input, Theme, Renderer> {
         use Input::*;
         use look::{button, text_input};
@@ -1143,7 +1205,7 @@ impl Scratch {
                 column![
                     m.view(),
                     row![
-                        text(&self.active.status).size(15).width(Fill),
+                        text(self.panel_status()).size(15).width(Fill),
                         stop_signal()
                     ]
                     .spacing(8)
@@ -1179,7 +1241,7 @@ impl Scratch {
                     ]
                     .spacing(8),
                     self.media_view(),
-                    text(&self.active.status).size(15)
+                    text(self.panel_status()).size(15)
                 ]
                 .height(Fill)
                 .spacing(12),
@@ -1612,10 +1674,10 @@ impl Scratch {
                     button("Cancel mic").on_press(CancelMic)
                 ]),
                 row![
-                    text(if self.queued() {
+                    text(if self.queued() && !self.state.saving {
                         self.state.queue_hint.as_ref()
                     } else {
-                        &self.active.status
+                        self.panel_status()
                     })
                     .width(Fill)
                     .size(14),

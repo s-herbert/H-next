@@ -119,6 +119,7 @@ pub struct Stream {
     invalid: bool,
     refusal: bool,
     finish: Option<String>,
+    chat_id: Option<String>,
     text: String,
     model: Option<String>,
     usage: Option<Value>,
@@ -133,6 +134,7 @@ enum Format {
     Responses(responses::State),
     Messages(anthropic::State),
     Gemini(gemini::State),
+    Cancelled(u64),
 }
 const MAX_RESPONSE: usize = 16 * 1024 * 1024;
 
@@ -148,6 +150,10 @@ impl Stream {
     pub fn cancelled_json(response: Response) -> Self {
         Self {
             invalid: true,
+            // An interrupted Responses stream may have reasoning at slot
+            // zero. Stop must use the same leading item as the live preview,
+            // even if the terminal was waiting for a database retry.
+            format: Format::Cancelled(response.first),
             text: response.text,
             calls: response.fragments,
             usage: response.usage,
@@ -162,6 +168,7 @@ impl Stream {
     fn first(&self) -> u64 {
         match &self.format {
             Format::Responses(s) => s.first(),
+            Format::Cancelled(first) => *first,
             _ => 0,
         }
     }
@@ -230,6 +237,7 @@ impl Stream {
                                 Format::Messages(_) => self.anthropic_event(v),
                                 Format::Gemini(_) => self.gemini_event(v),
                                 Format::Chat | Format::OpenRouter => self.consume(v, true),
+                                Format::Cancelled(_) => None,
                             })
                             .is_none()
                         {
@@ -297,9 +305,14 @@ impl Stream {
                 usage.insert(field.into(), raw[field].clone());
             }
         }
-        for key in ["prompt_tokens_details", "input_tokens_details"] {
-            if let Some(n) = raw[key]["cached_tokens"].as_u64() {
-                usage.insert(key.into(), serde_json::json!({"cached_tokens":n}));
+        for (key, count) in [
+            ("prompt_tokens_details", "cached_tokens"),
+            ("input_tokens_details", "cached_tokens"),
+            ("completion_tokens_details", "reasoning_tokens"),
+            ("output_tokens_details", "reasoning_tokens"),
+        ] {
+            if let Some(n) = raw[key][count].as_u64() {
+                usage.insert(key.into(), serde_json::json!({(count):n}));
             }
         }
         if !usage.is_empty() {
@@ -311,7 +324,25 @@ impl Stream {
         }
     }
     fn consume(&mut self, row: Value, streaming: bool) -> Option<()> {
-        if !row["error"].is_null() || row["choices"][0]["finish_reason"] == "error" {
+        // Local Chat endpoints can omit the completion ID. When supplied,
+        // a terminal or usage chunk must belong to the same completion.
+        if !row["id"].is_null() {
+            let id = row["id"].as_str()?;
+            if id.trim().is_empty() || self.chat_id.as_deref().is_some_and(|old| old != id) {
+                return None;
+            }
+            self.chat_id.get_or_insert_with(|| id.to_owned());
+        }
+        // A provider failure can be followed by a separate billing chunk.
+        // Only merge safe receipt fields from the failure onward.
+        if self.finish.as_deref() == Some("failed")
+            || !row["error"].is_null()
+            || !row["choices"][0]["error"].is_null()
+            || matches!(
+                row["choices"][0]["finish_reason"].as_str(),
+                Some("error" | "failed" | "network_error")
+            )
+        {
             self.failure_metadata(&row);
             self.finish = Some("failed".into());
             return Some(());
@@ -340,7 +371,7 @@ impl Stream {
             return None;
         }
         let delta = &c[if streaming { "delta" } else { "message" }];
-        if !delta.is_object() {
+        if !delta.is_object() || (!delta["role"].is_null() && delta["role"] != "assistant") {
             return None;
         }
         if !delta["refusal"].is_null() {
@@ -453,7 +484,7 @@ impl Stream {
             match self.finish.as_deref() {
                 Some("stop") if self.calls.is_empty() => Terminal::Complete,
                 Some("length" | "model_context_window_exceeded") => Terminal::Length,
-                Some("failed" | "network_error") => Terminal::Provider,
+                Some("failed") => Terminal::Provider,
                 Some("content_filter" | "sensitive") => Terminal::Refused,
                 Some("tool_calls") if !self.calls.is_empty() => {
                     if let Some(valid) = self.validate(accept) {

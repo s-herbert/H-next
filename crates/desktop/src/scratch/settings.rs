@@ -238,7 +238,7 @@ impl Search {
         hits.sort_unstable();
         self.results = hits.into_iter().map(|(_, i)| i).collect();
     }
-    pub(super) fn view(&self, state: &Snapshot) -> Element<'_, Input, Theme, Renderer> {
+    pub(super) fn view<'a>(&'a self, state: &'a Snapshot) -> Element<'a, Input, Theme, Renderer> {
         use Control::*;
         use Input::Settings;
         use look::{button, text_input};
@@ -289,6 +289,7 @@ impl Search {
                 .spacing(10),
                 search,
                 scrollable(results).height(Fill),
+                state.storage_status().map(|message| text(message).size(15)),
                 row![
                     text(format!(
                         "{} results    ·    ↑ ↓ select    ·    Enter opens",

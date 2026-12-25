@@ -536,11 +536,6 @@ impl Store {
             .query_map(params![request, exposed], |row|row.get::<_,Id>(0).map(|id|id as u64))?
             .collect::<rusqlite::Result<_>>()?)
     }
-    pub fn dispatched(&self, action: Action) -> Result<(String, Value)> {
-        let (name,raw):(String,String)=self.0.query_row("SELECT name,arguments FROM effect WHERE id=? AND owner=? AND dispatch_key=? AND state='dispatched'",
-            params![sql_id(action.id)?,sql_id(action.activation)?,encode(&action)?],|r|Ok((r.get(0)?,r.get(1)?)))?;
-        Ok((name, decode(&raw)?))
-    }
     pub fn checkpoint(&mut self, a: &Attempt, stream: &Stream) -> Result<()> {
         self.checkpoint_visible(a, stream, stream.partial())
     }
@@ -587,12 +582,12 @@ impl Store {
     /// Resolve every owner before recording any eligible intent. An unavailable
     /// owner invalidates the whole batch, but the generated text stays inspectable.
     pub fn finish(&mut self, a: &Attempt, r: Response) -> Result<Vec<Intent>> {
-        self.finish_response(a, r, None, None)
+        self.finish_response(a, &r, None, None)
     }
     /// Flush the received dialogue when a provider fails after playback
     /// started. Commit the final visible line and the last measured prefix
     /// together. Never use a replay's evidence or create an intent here.
-    pub fn finish_failure(&mut self, a: &Attempt, r: Response, progress: Progress) -> Result<()> {
+    pub fn finish_failure(&mut self, a: &Attempt, r: &Response, progress: &Progress) -> Result<()> {
         if matches!(
             r.terminal,
             crate::chat::Terminal::Complete | crate::chat::Terminal::Calls
@@ -606,11 +601,22 @@ impl Store {
     fn finish_response(
         &mut self,
         a: &Attempt,
-        r: Response,
+        r: &Response,
         defer: Option<&str>,
-        interrupted: Option<Progress>,
+        interrupted: Option<&Progress>,
     ) -> Result<Vec<Intent>> {
         let tx = self.0.transaction()?;
+        let pending = Self::record_response(&tx, a, r, defer, interrupted)?;
+        tx.commit()?;
+        Ok(pending)
+    }
+    fn record_response(
+        tx: &Connection,
+        a: &Attempt,
+        r: &Response,
+        defer: Option<&str>,
+        interrupted: Option<&Progress>,
+    ) -> Result<Vec<Intent>> {
         let owners: Option<Vec<_>> = r
             .calls
             .iter()
@@ -630,14 +636,14 @@ impl Store {
         };
 
         let checkpoint = if let Some(line) = deferred {
-            leading_progress(&tx, a, line)?
+            leading_progress(tx, a, line)?
         } else if !matches!(
             r.terminal,
             crate::chat::Terminal::Complete | crate::chat::Terminal::Calls
         ) && !shown.unwrap_or(&r.text).is_empty()
         {
             let mut p = match interrupted {
-                Some(latest) => latest,
+                Some(latest) => latest.clone(),
                 None => {
                     let saved: Option<String> = tx.query_row(
                         "SELECT delivery FROM request WHERE id=? AND state='running'",
@@ -657,14 +663,14 @@ impl Store {
         } else {
             None
         };
-        Received::from_response(&r, r.calls.is_empty()).record(
-            &tx,
+        Received::from_response(r, r.calls.is_empty()).record(
+            tx,
             a,
             &state,
             shown,
             checkpoint.as_deref(),
         )?;
-        set_reply(&tx, a, shown.unwrap_or(&r.text))?;
+        set_reply(tx, a, shown.unwrap_or(&r.text))?;
         let mut pending = vec![];
         if let Some(owners) = owners {
             for (call, activation) in r.calls.iter().zip(owners) {
@@ -677,7 +683,6 @@ impl Store {
                 });
             }
         }
-        tx.commit()?;
         Ok(pending)
     }
     /// The one-pair stage needs only the last round's attribution. Full
@@ -702,11 +707,21 @@ impl Store {
         Rows(&self.0).effects_for(replies)
     }
     pub fn dispatch(&mut self, a: Action) -> Result<()> {
-        changed(self.0.execute(
+        self.issue(a).map(drop)
+    }
+    /// Read the authorized command and journal its exact token in the same
+    /// transaction. A failed read/commit leaves the proposal at the head.
+    fn issue(&mut self, action: Action) -> Result<Dispatch> {
+        let tx = self.0.transaction()?;
+        let (name, raw): (String,String) = tx.query_row(
             "UPDATE effect SET state='dispatched', dispatch_key=? WHERE id=? AND state='proposed' AND owner=?
-            AND request IN (SELECT id FROM request WHERE turn=?)",
-            params![encode(&a)?,sql_id(a.id)?, sql_id(a.activation)?, sql_id(a.batch.turn)?],
-        )?)
+            AND request IN (SELECT id FROM request WHERE turn=?) RETURNING name, arguments",
+            params![encode(&action)?,sql_id(action.id)?,sql_id(action.activation)?,sql_id(action.batch.turn)?],
+            |row| Ok((row.get(0)?,row.get(1)?)),
+        ).optional()?.ok_or(Error::Invalid("record missing or stale"))?;
+        let args = decode(&raw)?;
+        tx.commit()?;
+        Ok(Dispatch { action, name, args })
     }
     pub fn settle(&mut self, a: Action, outcome: Outcome, result: Option<&str>) -> Result<()> {
         let (from, to) = match outcome {
@@ -718,14 +733,16 @@ impl Store {
         };
         changed(self.0.execute(
             "UPDATE effect SET state=?,result=? WHERE id=? AND state=? AND owner=?
-            AND request IN (SELECT id FROM request WHERE turn=?)",
+            AND request IN (SELECT id FROM request WHERE turn=?)
+            AND (state<>'dispatched' OR dispatch_key=?)",
             params![
                 to,
                 result,
                 sql_id(a.id)?,
                 from,
                 sql_id(a.activation)?,
-                sql_id(a.batch.turn)?
+                sql_id(a.batch.turn)?,
+                encode(&a)?
             ],
         )?)
     }
@@ -780,11 +797,15 @@ impl<'a> Received<'a> {
         let charge = self
             .usage
             .and_then(|u| a.generation.charge(&a.route().protocol, u));
+        // A newer usage report supersedes the whole estimate. It may
+        // reveal cache hits we have no price for. Only a missing report
+        // can retain both the earlier counts and their charge.
         changed(db.execute(
-            "UPDATE request SET state=?,body=?,shown=?,delivery=?,fragments=?,model=coalesce(?,model),
-                 usage=coalesce(?,usage),provider=coalesce(?,provider),charge=coalesce(?,charge)
-             WHERE id=? AND turn=? AND state='running'
-               AND EXISTS (SELECT 1 FROM turn WHERE id=request.turn AND reply=?)",
+            "UPDATE request SET state=?1,body=?2,shown=?3,delivery=?4,fragments=?5,model=coalesce(?6,model),
+                 usage=coalesce(?7,usage),provider=coalesce(?8,provider),
+                 charge=CASE WHEN ?7 IS NULL THEN charge ELSE ?9 END
+             WHERE id=?10 AND turn=?11 AND state='running'
+               AND EXISTS (SELECT 1 FROM turn WHERE id=request.turn AND reply=?12)",
             params![
                 status,
                 self.generated,
@@ -835,7 +856,7 @@ pub use inspection::Inspection;
 use inspection::Rows;
 mod attachments;
 mod delivery;
-pub use delivery::{Delivery, Mode};
+pub use delivery::{Delivery, Dispatch, Mode, PendingStop};
 mod continuation;
 
 /// Promote only the last checkpointed display prefix. The complete plan

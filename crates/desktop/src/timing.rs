@@ -18,8 +18,17 @@ use std::{
         mpsc,
     },
     thread::{self, JoinHandle},
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
+
+/// Wall time for stored records and prompt values. Device scheduling
+/// and elapsed durations use the monotonic clock instead.
+pub(crate) fn stamp() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
 
 const LIMIT: usize = 64 * 1024 * 1024;
 const Q: usize = 4096;
@@ -88,6 +97,8 @@ pub(crate) enum Event {
         waiting: bool,
     },
     OutputLost,
+    OutputRestored,
+    OutputUnavailable,
     SpeechFailed,
     Dispatch {
         token: u64,

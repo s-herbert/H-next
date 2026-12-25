@@ -376,6 +376,8 @@ fn saved_voices_page_without_sending_dialogue_or_switching_and_test_is_ephemeral
     app.handle(Input::Sound(SetVoice("id1".into())))?;
     app.handle(Input::Sound(Test))?;
     assert!(app.running() && app.state.checking_voice);
+    assert_eq!(app.active.status, "Testing the saved voice");
+    assert!(app.state.status.is_empty());
     let mut seen = false;
     while app.running() {
         clock.step(&mut app)?;
@@ -384,6 +386,7 @@ fn saved_voices_page_without_sending_dialogue_or_switching_and_test_is_ephemeral
     worker.join().unwrap();
     assert!(seen);
     assert!(app.active.deck.is_empty() && app.state.replay.is_none());
+    assert_eq!(app.active.status, "Voice test ended");
     assert!(app.db.selected(app.active.call)?.is_none());
     assert_eq!(app.active.composer.text(), "private draft");
     assert_eq!(app.db.run(|h| h.db.speech_usage())?.0, 1);
@@ -412,7 +415,14 @@ fn speech_to_stereo_stop_either_side_of_callback_commit() -> Result<()> {
     use plugins::Control::*;
     const DELAY: u64 = 20_000_000;
     const TEXT: &str = "I will start now.";
-    for before in [true, false] {
+    for scenario in [
+        "stop before",
+        "stop after",
+        "steer after",
+        "timeout",
+        #[cfg(windows)]
+        "timeout with failed write",
+    ] {
         let mut app = Scratch::new()?;
         let root = app.db.run(|h| Ok(h.plugins.root.clone()))?;
         let package = Review::read(fixture())?.install(&root)?;
@@ -461,7 +471,7 @@ fn speech_to_stereo_stop_either_side_of_callback_commit() -> Result<()> {
                 TEXT
             );
             respond(socket, line(TEXT));
-            speech
+            (speech, model)
         });
         for setting in [
             sound::Control::Enabled(true),
@@ -504,16 +514,73 @@ fn speech_to_stereo_stop_either_side_of_callback_commit() -> Result<()> {
         let end = end.expect("action cannot be submitted until the last speech frame");
         let now = origin + started.elapsed().as_nanos() as u64;
         assert!(now >= end);
-        let speech = server.join().unwrap();
+        let (speech, model) = server.join().unwrap();
         assert_eq!(controls.pair_samples(), 0);
         fake.1 = now;
-        if before {
+        if scenario.starts_with("timeout") {
+            // Hold the callback between submission and acknowledgment.
+            // The lane's external deadline still expires under Pause.
+            app.db.run(move |h| {
+                h.pause()?;
+                let fail = scenario == "timeout with failed write";
+                #[cfg(windows)]
+                let lock = fail
+                    .then(|| crate::block_writes(&root.parent().unwrap().join("scratch.sqlite")))
+                    .transpose()?;
+                let deadline = h.elapse_while_paused(Duration::from_secs(1_800));
+                let resume = h.pause();
+                assert_eq!(deadline.is_err(), fail);
+                assert_eq!(resume.is_err(), fail);
+                fake.write(&mut block, DELAY);
+                assert!(!fake.controls().has_pair());
+                assert!(block.iter().all(|v| *v == 0.));
+                #[cfg(windows)]
+                drop(lock);
+                Ok(())
+            })?;
+        } else if scenario == "stop before" {
             app.handle(Input::Stop)?;
             fake.write(&mut block, DELAY);
             assert!(!controls.pending_pair());
             assert!(block.iter().all(|v| *v == 0.));
             assert!(!controls.has_pair());
+        } else if scenario == "steer after" {
+            app.handle(Input::Compose("A little quieter".into()))?;
+            app.handle(Input::Send)?;
+            let call = app.active.call;
+            let active = app.state.active;
+            let ticket = app.state.ticket;
+            assert!(ticket.is_some());
+            // Force the callback to accept the tune between controller
+            // ticks. The very next model request must know it succeeded.
+            app.state = app.db.run(move |h| {
+                fake.write(&mut block, DELAY);
+                assert!(fake.controls().has_pair());
+                h.enter(
+                    call,
+                    Source::Selected,
+                    active,
+                    ticket,
+                    DraftInput::default(),
+                )
+            })?;
+            let mut socket = accept(&model);
+            let body = http_request(&mut socket)?;
+            let results = body["messages"].as_array().unwrap();
+            let result = results
+                .iter()
+                .find(|item| item["tool_call_id"] == "s1")
+                .unwrap();
+            let receipt: Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+            assert_eq!(receipt["status"], "confirmed");
+            app.handle(Input::Stop)?;
         } else {
+            // A short pause must leave a valid submission in place.
+            app.db.run(|h| {
+                h.pause()?;
+                h.pause()
+            })?;
+            assert!(controls.pending_pair());
             fake.write(&mut block, DELAY);
             let onset = block
                 .as_chunks::<2>()
@@ -535,7 +602,11 @@ fn speech_to_stereo_stop_either_side_of_callback_commit() -> Result<()> {
         assert_eq!(saved[0].state, "presented");
         assert_eq!(
             saved[1].state,
-            if before { "cancelled" } else { "confirmed" }
+            if scenario == "stop before" || scenario.starts_with("timeout") {
+                "cancelled"
+            } else {
+                "confirmed"
+            }
         );
         assert_ne!(saved[2].state, "presented");
         drop(speech);
@@ -631,8 +702,24 @@ fn separate_raw_paragraph_break_starts_speech_before_next_token() -> Result<()> 
 /// suffix separately, even before the next 500 ms checkpoint.
 #[test]
 fn provider_loss_during_spoken_preview_keeps_the_cut_separate_from_the_flush() -> Result<()> {
+    failed_preview(false)
+}
+
+#[cfg(windows)]
+#[test]
+fn stop_while_the_failed_preview_is_saving_keeps_the_measured_speech() -> Result<()> {
+    failed_preview(true)
+}
+
+fn failed_preview(stop_while_saving: bool) -> Result<()> {
     use sound::Control::*;
-    let mut app = Scratch::new()?;
+    let temp = tempfile::tempdir()?;
+    let profile = crate::profile::Profile::parse(temp.path(), std::iter::empty(), false)?;
+    let mut app = if stop_while_saving {
+        Scratch::profile(profile.clone())?
+    } else {
+        Scratch::new()?
+    };
     let model = TcpListener::bind("127.0.0.1:0")?;
     let speech = TcpListener::bind("127.0.0.1:0")?;
     let dest = format!("http://{}/voice", speech.local_addr()?);
@@ -675,10 +762,24 @@ fn provider_loss_during_spoken_preview_keeps_the_cut_separate_from_the_flush() -
     while !app.state.caption.contains("breathing") {
         clock.step(&mut app)?;
     }
+    #[cfg(windows)]
+    let lock = stop_while_saving
+        .then(|| crate::block_writes(&profile.path.join("call.sqlite")))
+        .transpose()?;
     let failed = json!({"error":{"code":"provider_failure","message":"sample error"}});
     write!(socket, "data: {failed}\n\ndata: [DONE]\n\n")?;
     drop(socket);
-    while app.running() {
+    #[cfg(windows)]
+    if let Some(lock) = lock {
+        while !app.state.saving {
+            clock.step(&mut app)?;
+        }
+        assert!(app.running());
+        app.handle(Input::Stop)?;
+        assert!(!app.running() && app.state.saving);
+        drop(lock);
+    }
+    while app.running() || app.state.saving {
         clock.step(&mut app)?;
     }
     assert_eq!(app.active.card.answer, raw);
@@ -1180,5 +1281,191 @@ fn offline_replays_keep_their_policy_when_queued_behind_live_speech() -> Result<
             .accept()
             .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
     );
+    Ok(())
+}
+
+/// The room changed its default device during a spoken instruction. The
+/// transport may repeat this sentence, but neither the earlier action nor
+/// the already paid voice request can run again, even with the cache off.
+#[test]
+fn restart_only_the_interrupted_sentence_and_continue_the_same_turn() -> Result<()> {
+    let (mut app, driver, speech, worker) = prepare_script(vec![
+        ("voice_fx", json!({"preset":"ethereal"})),
+        (
+            "speak",
+            json!({"text":"All set. Stay with me for a moment."}),
+        ),
+        ("voice_fx", json!({"preset":"off"})),
+        ("speak", json!({"text":"Here we are."})),
+    ])?;
+    for setting in [sound::Control::Cache(false), sound::Control::Save] {
+        app.handle(Input::Sound(setting))?;
+    }
+    let logdir = tempfile::tempdir()?;
+    let path = logdir.path().join("handoff.jsonl");
+    let log = app.start_log(&path)?;
+    let service = thread::spawn(move || {
+        for expected in ["All set. Stay with me for a moment.", "Here we are."] {
+            let mut socket = accept(&speech);
+            let data = read_request(&mut socket, "/voice", None).unwrap();
+            assert_eq!(data["text"], expected);
+            respond(socket, line(expected));
+        }
+        speech.set_nonblocking(true).unwrap();
+        speech
+    });
+    app.handle(Input::Compose("Guide me".into()))?;
+    app.handle(Input::Send)?;
+    let reply = app.active.deck[0].assistant;
+    let mut clock = Clock::new(driver);
+    while !app.state.caption.contains("with") {
+        assert!(app.running(), "{}", app.active.status);
+        clock.step(&mut app)?;
+    }
+    let turn = app.state.active;
+    let old_epoch = app.state.voice_epoch;
+    assert_eq!(app.state.effect, Fx::Ethereal);
+    app.handle(Input::Pause)?;
+    let prefix = app.state.caption.clone();
+    clock.driver.disconnect();
+    while app.state.voice_epoch == old_epoch {
+        clock.step(&mut app)?;
+    }
+    assert_eq!(app.state.active, turn);
+    let driver = app.db.run(|e| e.restore_output(48_000))?;
+    let mut fresh = Clock::new(driver);
+    for _ in 0..15 {
+        fresh.step(&mut app)?;
+    }
+    assert_eq!(app.state.caption, prefix);
+    assert!(app.state.paused);
+    assert_eq!(app.state.effect, Fx::Ethereal);
+    let resumed_epoch = app.state.voice_epoch;
+    assert_ne!(resumed_epoch, old_epoch);
+    app.handle(Input::Pause)?;
+    let mut repeated = false;
+    while app.running() {
+        fresh.step(&mut app)?;
+        if app.state.effect == Fx::Ethereal {
+            assert!(app.state.caption.starts_with(prefix.as_ref()));
+            if let Some(cue) = &app.state.cue {
+                let word = &cue.text[cue.accent_from..];
+                assert_ne!(word, "All");
+                repeated |= word == "Stay";
+            }
+        } else {
+            assert!(repeated, "Action overtook the repeated sentence");
+        }
+    }
+    worker.join().unwrap();
+    let server = service.join().unwrap();
+    assert!(
+        server
+            .accept()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+    );
+    assert!(repeated);
+    assert_eq!(
+        app.active.card.answer,
+        "All set. Stay with me for a moment.\n\nHere we are."
+    );
+    let saved = app.db.run(move |h| h.db.effects(reply))?;
+    assert_eq!(
+        saved.iter().map(|e| e.state.as_str()).collect::<Vec<_>>(),
+        ["confirmed", "presented", "confirmed", "presented"]
+    );
+    let delivery = saved[1].delivery.as_ref().unwrap();
+    assert_eq!(delivery.voiced.len(), 8);
+    assert!(delivery.voiced.windows(2).all(|p| p[0].end <= p[1].start));
+    log.finish()?;
+    let rows = std::fs::read_to_string(path)?;
+    let events = rows
+        .lines()
+        .map(|v| serde_json::from_str::<Value>(v).unwrap())
+        .collect::<Vec<_>>();
+    let count = |name: &str| events.iter().filter(|e| e["event"] == name).count();
+    assert_eq!(count("request"), 1);
+    assert_eq!(count("dispatch"), 2);
+    assert_eq!(count("output_lost"), 1);
+    assert_eq!(count("output_restored"), 1);
+    assert_eq!(count("speech_failed"), 0);
+    Ok(())
+}
+
+#[test]
+fn missing_replacement_device_skips_dependencies_only_after_the_retries() -> Result<()> {
+    const LINE: &str = "All set. Stay with me for a few more moments.";
+    for control in ["exhaust", "stop voice", "stop turn"] {
+        let (mut app, driver, speech, worker) = scripted(vec![
+            ("voice_fx", json!({"preset":"ethereal"})),
+            ("speak", json!({"text":LINE})),
+            ("voice_fx", json!({"preset":"off"})),
+        ])?;
+        let reply = app.active.deck[0].assistant;
+        let mut clock = Clock::new(driver);
+        let mut socket = accept(&speech);
+        assert_eq!(read_request(&mut socket, "/voice", None)?["text"], LINE);
+        respond(socket, line(LINE));
+        speech.set_nonblocking(true)?;
+        while !app.state.caption.contains("Stay") {
+            assert!(app.running(), "{}", app.active.status);
+            clock.step(&mut app)?;
+        }
+        let epoch = app.state.voice_epoch;
+        clock.driver.disconnect();
+        while app.state.voice_epoch == epoch {
+            clock.step(&mut app)?;
+        }
+        // With no replacement injected, every reopen fails locally.
+        // Before exhaustion the same paused line still owns its action.
+        let held = app.state.caption.clone();
+        assert!(LINE.starts_with(held.as_ref()) && held.len() < LINE.len());
+        let proposals = app.db.run(move |h| h.db.effects(reply))?;
+        assert_eq!(proposals[0].state, "confirmed");
+        assert!(proposals[1..].iter().all(|e| e.state == "proposed"));
+        assert_eq!(app.state.effect, Fx::Ethereal);
+        match control {
+            "stop voice" => app.handle(Input::Sound(sound::Control::StopVoice))?,
+            "stop turn" => app.handle(Input::Stop)?,
+            _ => (),
+        }
+        while app.running() {
+            clock.step(&mut app)?;
+            if control == "exhaust" && app.state.speaking {
+                assert_eq!(app.state.caption, held);
+                assert_eq!(app.state.effect, Fx::Ethereal);
+            }
+        }
+        worker.join().unwrap();
+        assert!(
+            speech
+                .accept()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+        );
+        let saved = app.db.run(move |h| h.db.effects(reply))?;
+        assert_eq!(saved[0].state, "confirmed");
+        match control {
+            "stop voice" => {
+                assert_eq!(app.active.card.answer, LINE);
+                assert_eq!(saved[1].state, "presented");
+                assert_eq!(saved[2].state, "confirmed");
+                assert_eq!(app.state.effect, Fx::Off);
+            }
+            "stop turn" => {
+                assert_eq!(app.active.card.answer, LINE);
+                assert_eq!(saved[2].state, "cancelled");
+                assert_eq!(app.state.effect, Fx::Ethereal);
+            }
+            _ => {
+                assert_eq!(app.active.card.answer, held.as_ref());
+                assert!(
+                    saved[1..]
+                        .iter()
+                        .all(|e| e.state == "skipped" && e.result.as_deref() == Some("RouteLost"))
+                );
+                assert_eq!(app.state.effect, Fx::Ethereal);
+            }
+        }
+    }
     Ok(())
 }

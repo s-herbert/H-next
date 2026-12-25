@@ -177,6 +177,12 @@ fn stop_voice_stop_turn_or_steer_after_confirmed_action() -> Result<()> {
         player.prepare(piece, &audio("Ready"))?;
         player.position(&mut db, piece, 3200, SECOND)?;
         let first = player.dispatch(&mut db, SECOND)?.unwrap();
+        let mut stale = first;
+        stale.batch.session += 1;
+        assert!(
+            db.settle(stale, h_call::lane::Outcome::Confirmed, Some("stale"))
+                .is_err()
+        );
         let mut mixer = Mixer::new(32000);
         assert!(mixer.pair.tune([120., 125.], 0.15, 1, 32000));
         assert!(player.observe(&mut db, SECOND, first, true, "started")?);
@@ -838,6 +844,50 @@ fn stop_withholds_a_possible_rejection_and_late_usage_uses_the_original_prices()
 }
 
 #[test]
+fn a_final_usage_receipt_replaces_its_checkpoint_price_even_when_no_longer_known() -> Result<()> {
+    use h_call::generation::{Prices, Settings};
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("revised-bill");
+    let mut db = Store::create(&file)?;
+    let (call, initial) = setup(&mut db)?;
+    db.finish(&initial, Stream::default().abort(true))?;
+    let (a, ()) = db.accept_turn(
+        call,
+        AcceptedInput::New(&draft("another")),
+        &Observations::default(),
+        4,
+        Offered {
+            generation: Settings {
+                prices: Some(Prices {
+                    input: 2.,
+                    output: 8.,
+                    cache_read: None,
+                    cache_write: None,
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        |_| Ok(()),
+    )?;
+    let mut stream = Stream::default();
+    let interim = json!({"choices":[{"delta":{"content":"Here."}}],"usage":{"prompt_tokens":80,"completion_tokens":1}});
+    stream.feed(format!("data: {interim}\n\n").as_bytes());
+    db.checkpoint(&a, &stream)?;
+    assert!(db.provenance(a.reply)?[0].charge.is_some());
+    let counts = json!({"prompt_tokens":80,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":40}});
+    let end = json!({"choices":[{"delta":{},"finish_reason":"stop"}],"usage":counts});
+    stream.feed(format!("data: {end}\n\ndata: [DONE]\n\n").as_bytes());
+    db.finish(&a, stream.finish(|_, _| false))?;
+    drop(db);
+    let db = Store::reopen(&file)?;
+    let final_bill = db.provenance(a.reply)?.pop().unwrap();
+    assert_eq!(final_bill.usage, Some(counts));
+    assert_eq!(final_bill.charge, None);
+    Ok(())
+}
+
+#[test]
 fn speech_without_initial_alignment_never_runs_ahead_or_waits_forever_after_seal() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut db = Store::create(&dir.path().join("no-timestamps"))?;
@@ -1199,6 +1249,360 @@ fn terminal_while_held_keeps_only_the_checkpointed_leading_caption_on_crash() ->
                 assert_eq!(progress.displayed, "Keep");
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_missed_prefix_save_does_not_break_voice_and_the_final_commit_still_gates_tools() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery");
+    let mut db = Store::create(&path)?;
+    let (_, a) = setup(&mut db)?;
+    let fault = rusqlite::Connection::open(&path)?;
+    let mut p = Playback::new(1, true);
+    p.activate(7);
+    p.accept_live(
+        &mut db,
+        &a,
+        response(&["Hello there.", "", "Ready?"]),
+        Mode::Ordered,
+        0,
+    )?;
+    p.tick(&mut db, 0)?;
+    let piece = p.piece().unwrap();
+    p.prepare(piece, &audio("Hello"))?;
+    fault.execute_batch("CREATE TRIGGER miss BEFORE UPDATE OF delivery ON effect BEGIN SELECT RAISE(ABORT,'miss'); END")?;
+    assert!(p.position(&mut db, piece, 1600, SECOND / 20)?);
+    assert!(p.take_warning().is_some());
+    assert_eq!(p.progress().unwrap().displayed, "Hello");
+    assert_eq!(p.piece(), Some(piece));
+    assert!(p.dispatch(&mut db, SECOND / 16)?.is_none());
+    // Presentation itself is mandatory. No action can pass it, nor can
+    // retrying the transaction release a second presentation or dispatch.
+    assert!(p.position(&mut db, piece, 3200, SECOND / 10).is_err());
+    assert!(p.dispatch(&mut db, SECOND / 8).is_err());
+    assert!(
+        db.effects(a.reply)?
+            .iter()
+            .all(|step| step.state == "proposed")
+    );
+    fault.execute_batch("DROP TRIGGER miss; CREATE TRIGGER no_dispatch BEFORE UPDATE OF state ON effect WHEN new.state='dispatched' BEGIN SELECT RAISE(ABORT,'miss'); END")?;
+    assert!(p.dispatch(&mut db, SECOND / 4).is_err());
+    assert_eq!(db.message(a.reply)?.text, "Hello there.");
+    assert_eq!(db.effects(a.reply)?[1].state, "proposed");
+    fault.execute_batch("DROP TRIGGER no_dispatch;")?;
+    let action = p.dispatch(&mut db, SECOND / 2)?.unwrap();
+    assert!(p.dispatch(&mut db, SECOND / 2)?.is_none());
+    fault.execute_batch("CREATE TRIGGER no_result BEFORE UPDATE ON effect WHEN new.state='confirmed' BEGIN SELECT RAISE(ABORT,'miss'); END;")?;
+    assert!(p.observe(&mut db, SECOND, action, true, "Done").is_err());
+    assert!(p.dispatch(&mut db, 2 * SECOND)?.is_none());
+    assert!(p.piece().is_none());
+    fault.execute_batch("DROP TRIGGER no_result")?;
+    assert!(p.observe(&mut db, 3 * SECOND, action, true, "Done")?);
+    p.tick(&mut db, 3 * SECOND)?;
+    assert!(p.piece().is_some());
+    assert_eq!(db.message(a.reply)?.text, "Hello there.");
+    assert_eq!(db.effects(a.reply)?[1].state, "confirmed");
+    Ok(())
+}
+
+#[test]
+fn route_failure_during_a_storage_outage_keeps_the_last_caption_once() -> Result<()> {
+    for ordered in [true, false] {
+        for stop in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("route");
+            let mut db = Store::create(&path)?;
+            let (_, a) = setup(&mut db)?;
+            let reply = a.reply;
+            let mut p = Playback::new(1, true);
+            p.activate(7);
+            let (response, mode) = if ordered {
+                (response(&["Hello there.", "", "Ready?"]), Mode::Ordered)
+            } else {
+                let raw = json!({"choices":[{"message":{"content":"Hello there.","tool_calls":[
+                    {"id":"one","function":{"name":"switch","arguments":"{}"}}
+                ]},"finish_reason":"tool_calls"}]});
+                (
+                    Stream::complete(raw.to_string().as_bytes(), |_, _| true),
+                    Mode::Deferred { speech: true },
+                )
+            };
+            p.accept_live(&mut db, &a, response, mode, 0)?;
+            p.tick(&mut db, 0)?;
+            let piece = p.piece().unwrap();
+            p.prepare(piece, &audio("Hello"))?;
+            let fault = rusqlite::Connection::open(&path)?;
+            fault.execute_batch(
+                "CREATE TRIGGER no_effect BEFORE UPDATE ON effect BEGIN SELECT RAISE(ABORT,'miss'); END;
+                 CREATE TRIGGER no_delivery BEFORE UPDATE OF delivery ON request BEGIN SELECT RAISE(ABORT,'miss'); END",
+            )?;
+            assert!(p.position(&mut db, piece, 1600, SECOND / 20)?);
+            assert!(p.take_warning().is_some());
+            assert_eq!(p.progress().unwrap().displayed, "Hello");
+            assert!(
+                p.failed(&mut db, piece, h_call::lane::Failure::RouteLost)
+                    .is_err()
+            );
+            assert!(p.piece().is_none());
+            let mut cut = stop.then(|| p.end_turn(a, Stream::default(), "Hello", None));
+            if let Some(cut) = &mut cut {
+                assert!(cut.save(&mut db).is_err());
+                assert_eq!(cut.visible(""), "Hello");
+            }
+            fault.execute_batch("DROP TRIGGER no_effect; DROP TRIGGER no_delivery")?;
+            if let Some(cut) = &mut cut {
+                cut.save(&mut db)?;
+            }
+            p.tick(&mut db, SECOND)?;
+            assert!(p.dispatch(&mut db, SECOND)?.is_none());
+            assert!(p.idle());
+            assert_eq!(db.message(reply)?.text, "Hello");
+            drop(fault);
+            drop(db);
+            let db = Store::reopen(&path)?;
+            assert_eq!(db.message(reply)?.text, "Hello");
+            let effects = db.effects(reply)?;
+            assert!(!effects.is_empty());
+            assert!(
+                effects
+                    .iter()
+                    .all(|e| e.state == "skipped" && e.result.as_deref() == Some("RouteLost"))
+            );
+            if ordered {
+                let delivery = effects[0].delivery.as_ref().unwrap();
+                assert!(delivery.interrupted);
+                assert_eq!(delivery.displayed, "Hello");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn detached_presentation(
+    db: &mut Store,
+    fault: &rusqlite::Connection,
+) -> Result<(Playback, PendingStop)> {
+    let (_, a) = setup(db)?;
+    let mut p = Playback::new(3, false);
+    p.activate(7);
+    p.accept_live(db, &a, response(&["Here.", "Later.", ""]), Mode::Ordered, 0)?;
+    p.tick(db, 0)?;
+    fault.execute_batch(
+        "CREATE TRIGGER no_save BEFORE UPDATE ON effect BEGIN SELECT RAISE(ABORT,'miss'); END",
+    )?;
+    assert!(p.tick(db, SECOND).is_err());
+    let mut stop = p.end_turn(a, Stream::default(), "Here.", None);
+    assert_eq!(stop.visible(""), "Here.");
+    assert!(stop.save(db).is_err());
+    assert!(p.idle());
+    assert!(p.dispatch(db, 2 * SECOND)?.is_none());
+    fault.execute_batch("DROP TRIGGER no_save")?;
+    Ok((p, stop))
+}
+
+#[test]
+fn a_deleted_reply_releases_its_detached_presentation_on_retry() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("deleted");
+    let mut db = Store::create(&path)?;
+    let fault = rusqlite::Connection::open(&path)?;
+    let (mut p, mut stop) = detached_presentation(&mut db, &fault)?;
+    let reply = stop.reply();
+    let call = db.message(reply)?.conversation;
+    db.delete(reply, true)?;
+    stop.save(&mut db)?;
+    assert!(db.deck(call)?.is_empty());
+    assert!(p.dispatch(&mut db, 3 * SECOND)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn stop_detaches_unsaved_presentation_without_flushing_the_next_line() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("cut");
+    let mut db = Store::create(&path)?;
+    let fault = rusqlite::Connection::open(&path)?;
+    let (mut p, mut stop) = detached_presentation(&mut db, &fault)?;
+    let reply = stop.reply();
+    fault.execute_batch("CREATE TRIGGER no_stop BEFORE UPDATE OF stopped ON turn BEGIN SELECT RAISE(ABORT,'miss'); END")?;
+    assert!(stop.save(&mut db).is_err());
+    assert_eq!(db.message(reply)?.text, "Here.");
+    fault.execute_batch("DROP TRIGGER no_stop")?;
+    stop.save(&mut db)?;
+    assert!(p.dispatch(&mut db, 3 * SECOND)?.is_none());
+    drop(fault);
+    drop(db);
+    let db = Store::reopen(&path)?;
+    assert_eq!(db.message(reply)?.text, "Here.");
+    assert_eq!(
+        db.effects(reply)?
+            .iter()
+            .map(|e| e.state.as_str())
+            .collect::<Vec<_>>(),
+        ["presented", "cancelled", "cancelled"]
+    );
+    Ok(())
+}
+
+#[test]
+fn steering_at_a_failed_line_boundary_never_applies_the_old_caption_to_the_next_clip() -> Result<()>
+{
+    for rollback in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("boundary");
+        let mut db = Store::create(&path)?;
+        let (_, a) = setup(&mut db)?;
+        let reply = a.reply;
+        let fault = rusqlite::Connection::open(&path)?;
+        let mut p = Playback::new(3, false);
+        p.activate(7);
+        p.accept_live(
+            &mut db,
+            &a,
+            response(&["Here.", "Later.", ""]),
+            Mode::Ordered,
+            0,
+        )?;
+        p.tick(&mut db, 0)?;
+        fault.execute_batch(
+            "CREATE TRIGGER no_save BEFORE UPDATE ON effect BEGIN SELECT RAISE(ABORT,'miss'); END",
+        )?;
+        assert!(p.tick(&mut db, SECOND).is_err());
+        fault.execute_batch("DROP TRIGGER no_save")?;
+        if rollback {
+            fault.execute_batch("CREATE TRIGGER no_steer BEFORE INSERT ON request BEGIN SELECT RAISE(ABORT,'miss'); END")?;
+        }
+        let stream = Stream::default();
+        let next = p.cut(&mut db, &a, &stream, "Here.", Some(&draft("wait")));
+        if rollback {
+            assert!(next.is_err());
+            p.end_turn(a, stream, "Here.", None).save(&mut db)?;
+        } else {
+            assert_eq!(next?.unwrap().prior_dialogue(), "Here.");
+        }
+        assert_eq!(db.message(reply)?.text, "Here.");
+        assert_eq!(
+            db.effects(reply)?
+                .iter()
+                .map(|e| e.state.as_str())
+                .collect::<Vec<_>>(),
+            ["presented", "cancelled", "cancelled"]
+        );
+        assert!(p.idle());
+    }
+    Ok(())
+}
+
+#[test]
+fn admission_can_retry_the_same_unconsumed_terminal_once_the_writer_recovers() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("preserve");
+    let mut db = Store::create(&path)?;
+    let (_, a) = setup(&mut db)?;
+    let fault = rusqlite::Connection::open(&path)?;
+    let mut p = Playback::new(1, false);
+    p.activate(7);
+    let mut data = response(&["Almost.", ""]);
+    fault.execute_batch("CREATE TRIGGER fail_batch BEFORE INSERT ON effect WHEN new.owner=7 BEGIN SELECT RAISE(ABORT,'miss'); END")?;
+    assert!(
+        p.accept_live(&mut db, &a, &mut data, Mode::Ordered, 0)
+            .is_err()
+    );
+    assert!(p.idle());
+    assert!(db.effects(a.reply)?.is_empty());
+    assert_eq!(db.provenance(a.reply)?[0].state, "running");
+    assert_eq!(data.calls().len(), 2);
+    fault.execute_batch("DROP TRIGGER fail_batch")?;
+    p.accept_live(&mut db, &a, &mut data, Mode::Ordered, SECOND)?;
+    p.tick(&mut db, SECOND)?;
+    assert!(p.dispatch(&mut db, 2 * SECOND)?.is_some());
+    assert!(p.dispatch(&mut db, 3 * SECOND)?.is_none());
+    assert_eq!(db.effects(a.reply)?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_steer_must_have_readable_history_before_it_can_consume_a_ticket() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("steer");
+    let mut db = Store::create(&path)?;
+    let (call, a) = setup(&mut db)?;
+    let mut slot = InputQueue::default();
+    let raw = DraftInput {
+        text: "Wait {{user}}".into(),
+        files: vec![("image/png".into(), vec![1, 2, 3])],
+    };
+    slot.queue(a.turn, raw.clone())?;
+    db.stage_queue(call, slot.pending().unwrap())?;
+    db.save_composer(call, "later")?;
+    let fault = rusqlite::Connection::open(&path)?;
+    // Force the round-trip check inside continued() to reject a request
+    // even though both the INSERT and the queue consumption succeeded.
+    fault.execute_batch("CREATE TRIGGER bad AFTER INSERT ON request WHEN new.steer IS NOT NULL BEGIN UPDATE request SET steer=NULL WHERE id=new.id; END")?;
+    let mut p = Playback::new(3, false);
+    let mut next = raw.clone();
+    next.text = "Wait Lee".into();
+    assert!(matches!(
+        p.cut(&mut db, &a, &Stream::default(), "", Some(&next)),
+        Err(Error::Invalid("missing steer context"))
+    ));
+    let reply = a.reply;
+    p.end_turn(a, Stream::default(), "", None).save(&mut db)?;
+    assert_eq!(db.provenance(reply)?.len(), 1);
+    assert_eq!(db.call_state(call)?.draft, "Wait {{user}} later");
+    assert_eq!(db.composer_files(call)?, raw.files);
+    Ok(())
+}
+
+#[test]
+fn a_failed_skip_write_rolls_back_terminal_and_never_reserves_a_tool() -> Result<()> {
+    for ordered in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("retry");
+        let mut db = Store::create(&file)?;
+        let (_, a) = setup(&mut db)?;
+        let mut player = Playback::new(2, true);
+        let (mut result, mode) = if ordered {
+            // No activation. The entire ordered response will be rejected.
+            (response(&["Hello.", ""]), Mode::Ordered)
+        } else {
+            // The provisional voice failed before the terminal calls arrived.
+            player.activate(7);
+            let mut stream = Stream::default();
+            stream.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"I will switch it.\\n\\nWait\"}}]}\n\n");
+            player.preview_text(&a, &stream)?;
+            let piece = player.piece().unwrap();
+            player.failed(&mut db, piece, h_call::lane::Failure::Speech)?;
+            stream.feed(b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"one\",\"function\":{\"name\":\"switch\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n");
+            (
+                stream.finish(|name, _| name == "switch"),
+                Mode::Deferred { speech: false },
+            )
+        };
+        let fault = rusqlite::Connection::open(&file)?;
+        fault.execute_batch("CREATE TRIGGER no_skip BEFORE UPDATE OF state ON effect WHEN new.state='skipped' BEGIN SELECT RAISE(ABORT,'miss'); END")?;
+        assert!(matches!(
+            player.accept_live(&mut db, &a, &mut result, mode, 0),
+            Err(Error::Database(_))
+        ));
+        assert!(db.effects(a.reply)?.is_empty());
+        assert_eq!(db.attribution(a.reply)?.unwrap().state, "running");
+        fault.execute_batch("DROP TRIGGER no_skip")?;
+        let retry = player.accept_live(&mut db, &a, &mut result, mode, 0);
+        if ordered {
+            assert!(matches!(retry, Err(Error::PermissionExpired)));
+        } else {
+            assert!(retry?.is_some());
+        }
+        player.tick(&mut db, 0)?;
+        assert!(player.dispatch(&mut db, 30 * SECOND)?.is_none());
+        let stored = db.effects(a.reply)?;
+        assert_eq!(stored.len(), if ordered { 2 } else { 1 });
+        assert!(stored.iter().all(|e| e.state == "skipped"));
+        assert!(player.idle());
     }
     Ok(())
 }

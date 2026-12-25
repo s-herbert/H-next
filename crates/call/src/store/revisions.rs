@@ -23,8 +23,22 @@ fn content(block: &Block) -> Result<Block> {
 impl Store {
     /// An unpinned block creates a new identity. Publishing an edit must
     /// name the current revision, to avoid clobbering a newer shared edit.
-    pub fn publish_prompt(&mut self, block: &mut Block) -> Result<Id> {
-        let data = serde_json::to_string(&content(block)?)
+    pub fn publish_prompt(&mut self, doc: &mut Preset, id: u32) -> Result<Id> {
+        let block = doc
+            .blocks
+            .iter_mut()
+            .find(|b| b.id == id)
+            .ok_or(Error::Invalid("Select a prompt"))?;
+        let mut shared = content(block)?;
+        // An exact variant replaces the default's route rule. Carry the
+        // donor's stronger rule on every selectable text in this revision.
+        if doc.local_only {
+            shared.options.local_only = true;
+            for variant in &mut shared.options.variants {
+                variant.local_only = true;
+            }
+        }
+        let data = serde_json::to_string(&shared)
             .map_err(|_| Error::Invalid("prompt serialization failed"))?;
         let tx = self.0.transaction()?;
         let prompt = if let Some(pin) = block.options.pin {
@@ -40,7 +54,8 @@ impl Store {
         )?;
         let pin = tx.last_insert_rowid();
         tx.commit()?;
-        block.options.pin = Some(pin);
+        shared.options.pin = Some(pin);
+        block.options = shared.options;
         Ok(pin)
     }
     pub fn pinned(&self, pin: Id) -> Result<Block> {

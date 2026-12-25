@@ -66,21 +66,28 @@ impl Store {
             .collect())
     }
     pub fn entry(&self, child: Id) -> Result<Entry> {
-        Ok(self.0.query_row(
-            "SELECT anchor,full_history,entry_summary FROM sidequest WHERE child=?",
-            [child],
-            |r| {
-                Ok(Entry {
-                    anchor: r.get(0)?,
-                    mode: if r.get::<_, bool>(1)? {
-                        Inheritance::Full
-                    } else {
-                        Inheritance::Summary
-                    },
-                    summary: r.get(2)?,
-                })
-            },
-        )?)
+        self.find_entry(child)?
+            .ok_or(Error::Invalid("Sidequest not found"))
+    }
+    fn find_entry(&self, child: Id) -> Result<Option<Entry>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT anchor,full_history,entry_summary FROM sidequest WHERE child=?",
+                [child],
+                |r| {
+                    Ok(Entry {
+                        anchor: r.get(0)?,
+                        mode: if r.get::<_, bool>(1)? {
+                            Inheritance::Full
+                        } else {
+                            Inheritance::Summary
+                        },
+                        summary: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
     }
     pub fn inherit(&mut self, child: Id, mode: Inheritance) -> Result<()> {
         changed(self.0.execute(
@@ -230,28 +237,26 @@ impl Store {
             }
         };
         let mut items = vec![];
-        if local.len() < limit
-            && self.0.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sidequest WHERE child=?)",
-                [call],
-                |r| r.get::<_, bool>(0),
-            )?
-        {
-            let entry = self.entry(call)?;
+        // The last local message (or a pending preview) can fill the window.
+        // Entry review is still required even when no inherited text fits.
+        if let Some(entry) = self.find_entry(call)? {
             match entry.mode {
-                Inheritance::Full => {
+                Inheritance::Full if local.len() < limit => {
                     let mut inherited = self.path(entry.anchor, limit - local.len())?;
                     inherited.append(&mut local);
                     local = inherited;
                 }
+                Inheritance::Full => {}
                 Inheritance::Summary => {
                     let summary = entry.summary.ok_or(Error::Invalid(
                         "Set an entry summary or choose full history",
                     ))?;
-                    items.push(ContextItem::Entry {
-                        child: call,
-                        summary,
-                    });
+                    if local.len() < limit {
+                        items.push(ContextItem::Entry {
+                            child: call,
+                            summary,
+                        });
+                    }
                 }
             }
         }

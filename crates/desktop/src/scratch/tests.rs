@@ -537,6 +537,52 @@ fn edit_review(app: &mut Scratch, text: &str) -> Result<()> {
 }
 
 #[test]
+fn sidequest_handoff_waits_for_the_destination_and_preserves_the_review_on_failure() -> Result<()> {
+    use review::Action::*;
+    let mut app = Scratch::new()?;
+    let parent = app.active.call;
+    app.handle(Input::Compose("initial".into()))?;
+    app.handle(Input::Send)?;
+    drain(&mut app);
+    app.handle(Input::Review(Open(Target::Entry)))?;
+    app.handle(Input::Review(Full))?;
+    let child = app.active.call;
+    // A recalled image referenced by local edits has gone missing.
+    // Loading the destination must fail without changing either call.
+    let missing = |app: &mut Scratch, id| -> Result<()> {
+        let mut draft = CallView::open(&app.db, id)?;
+        draft.setup = true;
+        draft.files.push(("image/png".into(), vec![1]));
+        app.parked.insert(id, draft.park(1));
+        Ok(())
+    };
+    missing(&mut app, parent)?;
+    app.handle(Input::Review(Open(Target::Return)))?;
+    edit_review(&mut app, "remember this")?;
+    assert!(app.handle(Input::Review(Save)).is_err());
+    assert_eq!(app.active.call, child);
+    assert_eq!(app.db.run(move |h| h.db.enter(parent))?, child);
+    assert!(app.db.run(move |h| h.db.return_summary(child))?.is_none());
+    assert!(app.active.review.is_some());
+    app.parked.remove(&parent);
+    app.handle(Input::Review(Save))?;
+    assert_eq!(app.active.call, parent);
+    assert_eq!(
+        app.db.run(move |h| h.db.return_summary(child))?.as_deref(),
+        Some("remember this")
+    );
+    missing(&mut app, child)?;
+    assert!(app.handle(Input::Review(Open(Target::Entry))).is_err());
+    assert_eq!(app.active.call, parent);
+    assert_eq!(app.db.run(move |h| h.db.enter(parent))?, parent);
+    app.parked.remove(&child);
+    app.handle(Input::Review(Open(Target::Entry)))?;
+    assert_eq!(app.active.call, child);
+    assert!(app.active.review.is_none());
+    Ok(())
+}
+
+#[test]
 fn review_entry_pause_reenter_edit_return_and_resend() -> Result<()> {
     use review::Action::*;
     let mut app = Scratch::new()?;
@@ -1550,9 +1596,9 @@ fn a_live_plugin_obeys_speech_stop_and_replay_rechecks_its_lease() -> Result<()>
     use std::{io::Write, net::TcpListener};
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let endpoint = format!("http://{}/responses", listener.local_addr()?);
+    let (release, paused) = std::sync::mpsc::channel();
     let server = std::thread::spawn(move || -> std::io::Result<()> {
-        let (mut c, _) = listener.accept()?;
-        c.set_read_timeout(Some(Duration::from_secs(6)))?;
+        let mut c = fixture_connection(&listener);
         let body = http_request(&mut c)?;
         let tools = body["tools"].to_string();
         assert!(tools.contains("beginSession") && tools.contains("Only a guide"));
@@ -1567,6 +1613,7 @@ fn a_live_plugin_obeys_speech_stop_and_replay_rechecks_its_lease() -> Result<()>
             json!({"type":"function","id":format!("step{i}"),"function":{"name":name,"arguments":args.to_string()}})
         ).collect::<Vec<_>>();
         let data=json!({"model":"local","choices":[{"message":{"tool_calls":calls},"finish_reason":"tool_calls"}]}).to_string();
+        paused.recv_timeout(Duration::from_secs(6)).unwrap();
         write!(
             c,
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1582,26 +1629,48 @@ fn a_live_plugin_obeys_speech_stop_and_replay_rechecks_its_lease() -> Result<()>
         .run(move |h| h.plugins.register(&mut h.db, package))?;
     app.handle(Input::Plugin(Open))?;
     app.handle(Input::Plugin(Enable("binaural".into())))?;
-    let mut output = app.db.run(|h| Ok(h.fake_output()))?;
-    let mut advance = |app: &mut Scratch, done: fn(&Scratch) -> bool| {
+    fn advance(
+        app: &mut Scratch,
+        mut output: Option<&mut crate::output::Fake>,
+        done: impl Fn(&Scratch) -> Result<bool>,
+    ) -> Result<()> {
         let limit = Instant::now() + Duration::from_secs(6);
         loop {
-            output.write(&mut [0.; 960], 10_000_000);
-            app.tick();
-            if done(app) {
-                return;
+            if let Some(driver) = &mut output {
+                driver.write(&mut [0.; 960], 10_000_000);
             }
-            assert!(
-                Instant::now() < limit,
-                "{} {:?} {}",
-                app.active.status,
-                app.state.plugin.problem,
-                app.state.plugin.status
-            );
+            app.poll()?;
+            if done(app)? {
+                return Ok(());
+            }
+            if Instant::now() >= limit {
+                // A failed action can trigger another POST after the one-shot
+                // fixture closed. Distinguish that from losing the original reply.
+                if let Some(reply) = app.active.deck.first().map(|item| item.assistant) {
+                    app.db.run(move |h| {
+                        let requests =
+                            h.db.provenance(reply)?
+                                .into_iter()
+                                .map(|q| q.state)
+                                .collect::<Vec<_>>();
+                        let effects =
+                            h.db.effects(reply)?
+                                .into_iter()
+                                .map(|e| e.state)
+                                .collect::<Vec<_>>();
+                        eprintln!("requests {requests:?}, effects {effects:?}");
+                        Ok(())
+                    })?;
+                }
+                panic!(
+                    "Plugin fixture timed out. Problem {:?}",
+                    app.state.plugin.problem
+                );
+            }
             std::thread::sleep(Duration::from_millis(7));
         }
-    };
-    advance(&mut app, |a| a.state.plugin.manifest.is_some());
+    }
+    advance(&mut app, None, |a| Ok(a.state.plugin.manifest.is_some()))?;
     let first = app.state.plugin.activation;
     app.handle(Input::Plugin(Close))?;
     app.handle(Input::Model("local".into()))?;
@@ -1627,6 +1696,7 @@ fn a_live_plugin_obeys_speech_stop_and_replay_rechecks_its_lease() -> Result<()>
     app.handle(Input::Send)?;
     let reply = app.active.deck[0].assistant;
     app.handle(Input::Pause)?;
+    release.send(()).unwrap();
     // A change while the original request is paused can affect only
     // future offers. Use the prior name to run and the canonical one to repeat.
     app.handle(Input::Prompt(prompts::Control::ToolName(
@@ -1635,15 +1705,26 @@ fn a_live_plugin_obeys_speech_stop_and_replay_rechecks_its_lease() -> Result<()>
     )))?;
     app.handle(Input::Save)?;
     server.join().unwrap()?;
-    std::thread::sleep(Duration::from_millis(120));
-    app.tick();
+    advance(&mut app, None, |a| {
+        let row = a.db.run(move |h| h.db.attribution(reply))?.unwrap();
+        if row.state == "running" {
+            return Ok(false);
+        }
+        assert_eq!(row.state, "calls");
+        Ok(true)
+    })?;
+    assert!(app.state.paused);
     assert!(!app.state.plugin.audible);
     let result = app.db.run(move |h| h.db.effects(reply))?;
+    assert_eq!(result.len(), 5);
     assert_eq!(result[1].state, "proposed");
+    // Opening the simulated device during setup would let its real idle
+    // timeout expire before this paused response can reach the first action.
+    let mut output = app.db.run(|h| Ok(h.fake_output()))?;
     app.handle(Input::Pause)?;
-    advance(&mut app, |a| {
-        a.state.plugin.audible && a.state.caption.contains("Stay")
-    });
+    advance(&mut app, Some(&mut output), |a| {
+        Ok(a.state.plugin.audible && a.state.caption.contains("Stay"))
+    })?;
     let result = app.db.run(move |h| h.db.effects(reply))?;
     assert_eq!(result[0].state, "presented");
     assert_eq!(result[1].state, "confirmed");
@@ -1678,13 +1759,15 @@ fn a_live_plugin_obeys_speech_stop_and_replay_rechecks_its_lease() -> Result<()>
     );
     app.handle(Input::Plugin(Open))?;
     app.handle(Input::Plugin(Reload(first, "binaural".into())))?;
-    advance(&mut app, |a| a.state.plugin.manifest.is_some());
+    advance(&mut app, Some(&mut output), |a| {
+        Ok(a.state.plugin.manifest.is_some())
+    })?;
     let second = app.state.plugin.activation;
     assert_ne!(first, second);
     assert!(!app.state.plugin.audible);
     assert!(app.handle(Input::Plugin(Repeat(first, reply, id))).is_err());
     app.handle(Input::Plugin(Repeat(second, reply, id)))?;
-    advance(&mut app, |a| a.state.plugin.audible);
+    advance(&mut app, Some(&mut output), |a| Ok(a.state.plugin.audible))?;
     app.handle(Input::Plugin(Off(second)))?;
     app.handle(Input::Plugin(Disable(second)))?;
     assert_eq!(app.db.run(move |h| h.repeats(call, reply))?[0].owner, None);

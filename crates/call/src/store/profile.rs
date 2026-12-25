@@ -54,10 +54,16 @@ impl Store {
     pub fn resume_call(&self) -> Result<Option<Id>> {
         let prior = self.preference::<Id>("active_call")?;
         let id: Option<Id> = if let Some(prior) = prior {
+            // A reviewed pause/end can commit just before the window
+            // switches back to the parent. Resolve the parent's current
+            // active child instead of reviving a stale saved child ID.
             self.0
-                .query_row("SELECT id FROM conversation WHERE id=?", [prior], |row| {
-                    row.get(0)
-                })
+                .query_row(
+                    "SELECT coalesce(s.main,c.id) FROM conversation c
+                     LEFT JOIN sidequest s ON s.child=c.id WHERE c.id=?",
+                    [prior],
+                    |row| row.get(0),
+                )
                 .optional()?
         } else {
             None
@@ -142,8 +148,28 @@ impl Store {
             .map(|s| decode(&s))
             .transpose()
     }
+    const SAVE_PREFERENCE: &'static str = "INSERT INTO preference VALUES(?,?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value";
     pub fn prefer<T: Serialize>(&mut self, key: &str, value: &T) -> Result<()> {
-        self.0.execute("INSERT INTO preference VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value",params![key,encode(value)?])?;
+        self.0
+            .execute(Self::SAVE_PREFERENCE, params![key, encode(value)?])?;
+        Ok(())
+    }
+    /// Publish a changed list and forget one owned setting in the same commit.
+    pub fn prefer_and_forget<T: Serialize>(
+        &mut self,
+        key: &str,
+        value: &T,
+        forget: &str,
+    ) -> Result<()> {
+        if key == forget {
+            return Err(Error::Invalid("Cannot save and delete the same setting"));
+        }
+        let value = encode(value)?;
+        let tx = self.0.transaction()?;
+        tx.execute(Self::SAVE_PREFERENCE, params![key, value])?;
+        tx.execute("DELETE FROM preference WHERE key=?", [forget])?;
+        tx.commit()?;
         Ok(())
     }
     pub fn calls(&self) -> Result<Vec<CallSummary>> {
@@ -340,6 +366,45 @@ fn validate_contents(db: &Connection) -> Result<()> {
     }
     Ok(())
 }
+/// Preserve authored pronunciation and synthesis settings. An old or
+/// future field must never reauthorize an input device or external service.
+fn restore_preferences(target: &Connection) -> Result<()> {
+    use serde_json::Value;
+    let settings: Option<String> = target
+        .query_row(
+            "SELECT value FROM preference WHERE key='voice'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    target.execute(
+        "DELETE FROM preference WHERE key NOT IN
+         ('active_call','presentation','mix','text_rules','blocked_tools','muted','caption_hidden')
+         AND key NOT GLOB 'summary/[0-9]*/entry' AND key NOT GLOB 'summary/[0-9]*/return'",
+        [],
+    )?;
+    if let Some(raw) = settings
+        && let Ok(Value::Object(mut voice)) = serde_json::from_str(&raw)
+    {
+        voice.retain(|key, v| match key.as_str() {
+            "aliases" | "voice" | "model" | "hint" => v.is_string(),
+            "cache" | "streaming" | "boost" => v.is_boolean(),
+            "stability" | "similarity" | "style" => {
+                v.as_f64().is_some_and(|n| (0.0..=1.0).contains(&n))
+            }
+            "break_ms" => v.as_u64().is_some_and(|n| n <= 2000),
+            _ => false,
+        });
+        for mode in ["enabled", "autoplay", "dictation"] {
+            voice.insert(mode.into(), Value::Bool(false));
+        }
+        target.execute(
+            "INSERT INTO preference VALUES('voice',?)",
+            [encode(&voice)?],
+        )?;
+    }
+    Ok(())
+}
 fn copy(source: &Path, dest: &Path, cancel: impl Fn() -> bool, recover: bool) -> Result<()> {
     use rusqlite::backup::{Backup, StepResult};
     if source == dest || dest.try_exists()? {
@@ -387,11 +452,7 @@ fn copy(source: &Path, dest: &Path, cancel: impl Fn() -> bool, recover: bool) ->
         if recover && target.table_exists(None, "preference")? {
             // Restoring private history never opts this new profile into
             // cloud speech, IO devices or previously enabled packages.
-            target.execute(
-                "DELETE FROM preference WHERE key NOT IN ('active_call','presentation','mix','text_rules','blocked_tools')
-                 AND key NOT GLOB 'summary/[0-9]*/entry' AND key NOT GLOB 'summary/[0-9]*/return'",
-                [],
-            )?;
+            restore_preferences(&target)?;
         }
         validate_contents(&target)?;
         // FTS5 exposes the full inverted-index check as a write command.

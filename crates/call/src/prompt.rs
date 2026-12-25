@@ -67,8 +67,12 @@ impl Route {
                 "A cloud-tagged model cannot use a local-only preset",
             ));
         }
-        if (local_only && !local)
-            || !(self.endpoint.scheme() == "https" || (local && self.endpoint.scheme() == "http"))
+        if local_only && !local {
+            return Err(Error::Invalid(
+                "This preset or an enabled instruction is local-only. Choose a model on a loopback address.",
+            ));
+        }
+        if !(self.endpoint.scheme() == "https" || (local && self.endpoint.scheme() == "http"))
             || self.endpoint.host().is_none()
             || self.endpoint.password().is_some()
             || !self.endpoint.username().is_empty()

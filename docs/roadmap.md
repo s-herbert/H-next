@@ -1,8 +1,8 @@
 # H-next roadmap
 
-**Phase 4B in progress.** [Initial discovery and live work queue](behavioral-discovery.md#working-records) track the Rust call, offline checks and Windows desktop. [Desktop integration](behavioral-discovery.md#native-evidence--24-december) covers the new persistent profile, local backup and recovery, prompt editor, voice and captions. [Second pass checks](behavioral-discovery.md#second-pass-checks) cover timed delivery, queue and steering, sidequests, prompt revisions and local HTTP and WebSocket requests. The integrated baseline and 4C review remain open. H stays under feature freeze.
+**Phase 4B in progress.** [Initial discovery and live work queue](behavioral-discovery.md#working-records) track the Rust conversation engine, offline checks and Windows desktop. [Desktop integration](behavioral-discovery.md#native-evidence--24-december) covers the new persistent profile, local backup and recovery, prompt editor, voice and captions. [Second pass checks](behavioral-discovery.md#second-pass-checks) cover timed delivery, queue and steering, sidequests, prompt revisions and local HTTP and WebSocket requests. The [recovery checks](behavioral-discovery.md#recovery-and-integration-checks--24-december) and [4C audit](core-parity-audit.md) now include storage faults, output recovery and plugin lifecycle tests. The offline suite and 30-minute 4K check pass. [Remaining evidence](core-parity-audit.md#remaining-evidence) includes physical timing, a 4K render delay, live services and hands-on use. H stays under feature freeze.
 
-[Product](product.md) owns the experience. [Architecture](architecture.md) owns technical decisions and unresolved design questions. This page owns sequencing, scope and the backlog. It supersedes the execution plans in H's plugin proposals and the Electron handoff. The two repositories build independently. Links into H provide background when the checkouts are siblings.
+[Product](product.md) describes the experience and [what to keep from H](product.md#what-to-keep-from-h). [Architecture](architecture.md) owns technical decisions and unresolved design questions. This page owns sequencing, scope and the backlog. It supersedes the execution plans in H's plugin proposals and the Electron handoff. The two repositories build independently. Links into H provide background when the checkouts are siblings.
 
 ## Where we are
 
@@ -21,8 +21,8 @@
 | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Environment                                    | Run the [Windows native dependency check](../README.md#windows-development) from WSL with the Windows MSVC toolchain.                                                                                                          | Five checks passed on Windows x64 with Rust 1.100.1, including offscreen text on an RTX 4090 via Vulkan. Fixture decoding is covered in 4B. Physical playback remains untested.                                                   |
 | 4A · [Behavioral Discovery & Requirements](behavioral-discovery.md) | Trace the H workflows that constrain the Rust foundations. Identify gaps in the existing plans and decisions that need user input.                                                                                             | Prioritized requirements, initial acceptance checks, open decisions and a sequence of independently actionable work.                                                                                     |
-| 4B · First native call                         | Start with a headless controller and fake output, then an offline Windows call with timed captions, mist, seekable local video, a stereo fixture, Stop and a replayable trace.                                                 | Run the [offline scenario](architecture.md#offline-call-scenario). Verify speech, cue and effect order through interruption, starvation, seek and restart. No external device or packaged plugin needed. |
-| 4B · Core workflows                            | Investigate and build one flow at a time. Cover conversation storage, branches and sidequests, search, interchange, prompts, provider switching, streaming, tools, playback and the desktop. Exercise the prompt editor early. | Repeat the same behavior checks on native builds. Include setup-to-call continuity, failure recovery, a guided session and real listening checks. Demonstrate a complete call with plugins off.          |
+| 4B · First native conversation                 | Start with a headless controller and fake output, then an offline Windows conversation with timed captions, mist, seekable local video, a stereo fixture, Stop and a replayable trace.                                                 | Run the [offline scenario](architecture.md#offline-conversation-scenario). Verify speech, cue and effect order through interruption, starvation, seek and restart. No external device or packaged plugin needed. |
+| 4B · Core workflows                            | Investigate and build one flow at a time. Cover conversation storage, branches and sidequests, search, interchange, prompts, provider switching, streaming, tools, playback and the desktop. Exercise the prompt editor early. | Repeat the same behavior checks on native builds. Include returning from setup to the conversation, failure recovery, a guided session and real listening checks. Demonstrate a complete conversation with plugins off.          |
 | 4B · First native plugin                       | Build Binaurals against the smallest useful native SDK and local installer. Exercise both manual and model-driven actions.                                                                                                     | Install, explicitly enable, retune, stop, reload, disable, recover, uninstall and reinstall. Check stereo output, missing-plugin behavior, retained settings and cleanup.                                |
 | 4C · [Core parity audit](core-parity-audit.md) | Compare the implemented Rust workflows with H and the accepted differences. Recheck interactions across features.                                                                                                              | Evidence for each in-scope behavior, remaining gaps, decisions and manual checks. Fix regressions and rerun affected checks.                                                                             |
 | Phase 4 exit                                   | Account for each core area and verify accepted differences.                                                                                                                                                                    | Resolve blocking gaps. Record remaining exceptions and outstanding device checks. Require evidence of timing in use before claiming parity.                                                              |
@@ -34,15 +34,15 @@
 
 ### Mobile companion
 
-Mobile is a first-class priority, especially for younger users. Keep the [host and client responsibilities](architecture.md#mobile-companion) in mind during 4B. The Windows call stays first. Mobile has no fixed milestone yet.
+Mobile is a first-class priority, especially for younger users. Keep the [host and client responsibilities](architecture.md#mobile-companion) in mind during 4B. The Windows desktop comes first. Mobile has no fixed milestone yet.
 
-After the desktop call works, try joining it from a phone. Start with conversation selection, chat, voice, synchronized captions and essential controls such as Stop and mute. Test interruption and reconnect without repeating a tool action. Expand core feature coverage as practical. Leave detailed setup on the host.
+Once the desktop is ready, try continuing the same conversation from a phone. Start with conversation selection, chat, voice, synchronized captions and essential controls such as Stop and mute. Test interruption and reconnect without repeating a tool action. Expand core feature coverage as practical. Leave detailed setup on the host.
 
 Once Linux is stable, explore running the host locally in a Linux environment on Android. Check CPU compatibility, audio and device access on real hardware. A desktop Linux build alone does not establish [native Android compatibility](https://developer.android.com/ndk/guides/abis). This experiment is independent of the companion client.
 
 ### Model evaluations and turn flow
 
-The [first Codex CLI review](behavioral-discovery.md#steering-and-interrupted-history) traces active input, interrupted output and background messages. Test steering during live speech, distinguish intermediate dialogue from asynchronous results and investigate how compaction affects context. For tool failures, the recovery request includes the original ordered calls, arguments and outcomes, including skipped steps. Review how much of that context to retain in later history. Account for both core and plugin tools. Evaluate the behavior in a live call before adopting CLI conventions.
+The [first Codex CLI review](behavioral-discovery.md#steering-and-interrupted-history) traces active input, interrupted output and background messages. Test steering during live speech, distinguish intermediate dialogue from asynchronous results and investigate how compaction affects context. For tool failures, the recovery request includes the original ordered calls, arguments and outcomes, including skipped steps. Review how much of that context to retain in later history. Account for both core and plugin tools. Evaluate the behavior in a live conversation before adopting CLI conventions.
 
 Build an offline replayable harness for whole experiences. Design for provider-native `speak({text})` calls as the likely primary reply format during 4B. After the baseline, compare them against ordinary text with deferred effects on inexpensive models before changing defaults. Markers, structured envelopes and extra timing arguments can wait for a specific failure. [Evaluations](evaluations.md) covers the pilot, controls, live opt-in and how to judge results. Capture future comparisons in the [scenario backlog](../evals/scenarios.md).
 
@@ -54,7 +54,7 @@ See [feature boundaries](architecture.md#boundaries-by-feature). Local installat
 
 ### Later or conditional
 
-- **Living Space** is an optional, separately developed Unreal plugin. Keep the [bridge and room trial](architecture.md#the-optional-living-space) for later. No Unreal dependencies, dedicated hooks or room prototype in the first call.
+- **Living Space** is an optional, separately developed Unreal plugin. Keep the [bridge and room trial](architecture.md#the-optional-living-space) for later. No Unreal dependencies, dedicated hooks or room prototype in the baseline.
 - Start on Windows x64. Cross-platform qualification, hardware texture import and broader distribution trials come later. Revisit GStreamer only if transport complexity warrants it. Investigate performance when a problem appears. Keep synchronization, bounded resource use and interruption correctness in ordinary verification.
 - Consider explicit import from H's private database separately from #14. A shared live database or silent profile migration is outside the plan. Optional character themes must leave the app identity independent of the character.
 
@@ -138,7 +138,7 @@ Numbers preserve the original discussion order. Core commitments are identified 
 These are independent stretch goals. Keep the desktop app usable without
 an H account or either service.
 
-- **#17 Peer-to-peer (P2P) group calls.** Extend multi-character calls (#1)
+- **#17 Peer-to-peer (P2P) group conversations.** Extend multi-character conversations (#1)
   so friends can join each other's sessions. Each participant brings their
   own API key (BYOK), keeps it local and pays for their character's turns.
   Keep the relay lightweight and open source, with no central storage.
@@ -146,7 +146,7 @@ an H account or either service.
   can send to their model provider.
 - **#18 Community marketplace.** A separately hosted, optional site with
   its own sign-in for sharing characters, prompt presets, themes, plugins
-  and potentially stage effects or shaders. Keep private calls independent
+  and potentially stage effects or shaders. Keep private conversations independent
   of the site. Sharing a preset or theme grants no permission to run code.
 
 ### H. Core prompts and presets

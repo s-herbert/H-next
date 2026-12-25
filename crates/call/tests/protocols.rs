@@ -226,6 +226,25 @@ fn responses_speech_after_reasoning_progresses_only_when_first() {
 }
 
 #[test]
+fn stop_during_a_failed_responses_save_keeps_only_the_leading_dialogue() {
+    let rows = reasoning_before_speech();
+    for leading in [true, false] {
+        let mut items = rows[..5].to_vec();
+        if !leading {
+            items[1]["item"] = json!({"type":"function_call","id":"switch","call_id":"b","name":"switch","arguments":"{}"});
+            items[2]["item"] = items[1]["item"].clone();
+        }
+        // A network failure leaves the original output indices in the
+        // pending receipt. Stop can arrive before that receipt commits.
+        let pending = events(Stream::responses(), &items).abort(false);
+        let receipt = Stream::cancelled_json(pending);
+        assert_eq!(receipt.dialogue(), if leading { "Good ni" } else { "" });
+        assert_eq!(receipt.fragments()[&1].name, "speak");
+        assert!(receipt.finish(|_, _| true).calls().is_empty());
+    }
+}
+
+#[test]
 fn responses_sealed_items_cannot_change_target_or_receive_another_delta() {
     let e = reasoning_before_speech();
     for variant in 0..11 {
@@ -250,6 +269,53 @@ fn responses_sealed_items_cannot_change_target_or_receive_another_delta() {
         let r = events(Stream::responses(), &v).finish(|_, _| true);
         assert!(r.calls().is_empty(), "case {variant}");
         assert_eq!(r.terminal(), Terminal::Invalid, "case {variant}");
+    }
+}
+
+#[test]
+fn responses_completion_cannot_replace_a_streamed_refusal_with_a_tool_grant() {
+    let part = json!({"type":"refusal","refusal":"no"});
+    let message = json!({"type":"message","role":"assistant","id":"m","content":[part]});
+    let start = json!({"type":"response.created","response":{"id":"r"}});
+    let added = json!({"type":"response.output_item.added","output_index":0,
+        "item":{"type":"message","role":"assistant","id":"m","content":[]}});
+    let call = json!({"type":"function_call","id":"s","call_id":"a","name":"switch","arguments":"{}","status":"completed"});
+    let replacement = json!({"type":"message","role":"assistant","id":"m",
+        "content":[{"type":"output_text","text":"replacement"}]});
+    for refusal in [
+        json!({"type":"response.refusal.delta","item_id":"m","output_index":0,"content_index":0,"delta":"no"}),
+        json!({"type":"response.refusal.done","item_id":"m","output_index":0,"content_index":0,"refusal":"no"}),
+        json!({"type":"response.content_part.added","item_id":"m","output_index":0,"content_index":0,"part":part}),
+        json!({"type":"response.content_part.done","item_id":"m","output_index":0,"content_index":0,"part":part}),
+        json!({"type":"response.output_item.added","output_index":0,"item":message}),
+        json!({"type":"response.output_item.done","output_index":0,"item":message}),
+        json!({"type":"response.in_progress","response":{"id":"r","output":[message]}}),
+    ] {
+        // Exercise both a rewritten message and a malformed snapshot that
+        // drops the previously announced message altogether.
+        for output in [json!([replacement, call]), json!([call])] {
+            let mut rows = vec![start.clone()];
+            if refusal["type"] != "response.output_item.added" {
+                rows.push(added.clone());
+            }
+            rows.push(refusal.clone());
+            rows.push(
+                json!({"type":"response.completed","response":{"id":"r","status":"completed",
+                "output":output,"usage":{"output_tokens":7}}}),
+            );
+            let mut socket = Stream::responses();
+            for row in &rows {
+                socket.response_frame(row.to_string().as_bytes());
+            }
+            for s in [socket, events(Stream::responses(), &rows)] {
+                assert_eq!(s.usage(), Some(&json!({"output_tokens":7})));
+                let r = s.finish(|_, _| true);
+                assert_eq!(r.terminal(), Terminal::Refused, "{refusal}");
+                assert!(r.calls().is_empty());
+                assert!(r.text().is_empty());
+                assert!(r.failed_dialogue().is_none());
+            }
+        }
     }
 }
 
@@ -297,4 +363,88 @@ fn chat_vendor_failure_codes_are_receipts_not_action_authority() {
             assert!(received.calls().is_empty());
         }
     }
+}
+
+#[test]
+fn chat_calls_require_one_completion_and_an_assistant() {
+    let call =
+        json!({"index":0,"id":"a","type":"function","function":{"name":"switch","arguments":"{}"}});
+    let head = json!({"id":"one","choices":[{"delta":{"role":"assistant","tool_calls":[call]}}]});
+    let tail = json!({"id":"one","choices":[{"delta":{},"finish_reason":"tool_calls"}]});
+    for start in [Stream::default, Stream::openrouter] {
+        let finish = |rows: &[Value]| {
+            let mut s = events(start(), rows);
+            s.feed(b"data: [DONE]\n\n");
+            s.finish(|_, _| true)
+        };
+        let valid = [head.clone(), tail.clone()];
+        assert_eq!(finish(&valid).terminal(), Terminal::Calls);
+        for id in [json!("two"), json!(" "), json!(1)] {
+            let mut wrong = valid.clone();
+            wrong[1]["id"] = id;
+            let r = finish(&wrong);
+            assert_eq!(r.terminal(), Terminal::Invalid);
+            assert!(r.calls().is_empty());
+        }
+        let mut wrong = valid.clone();
+        wrong[1]["choices"][0]["delta"]["role"] = json!("user");
+        assert_eq!(finish(&wrong).terminal(), Terminal::Invalid);
+        let receipt = json!({"id":"two","choices":[],"usage":{"total_tokens":5}});
+        assert_eq!(
+            finish(&[head.clone(), tail.clone(), receipt]).terminal(),
+            Terminal::Invalid
+        );
+    }
+    let row = json!({"choices":[{"message":{"role":"tool","tool_calls":[call]},"finish_reason":"tool_calls"}]});
+    let bytes = row.to_string();
+    for r in [
+        Stream::complete(bytes.as_bytes(), |_, _| true),
+        Stream::openrouter_json(bytes.as_bytes(), |_, _| true),
+    ] {
+        assert_eq!(r.terminal(), Terminal::Invalid);
+        assert!(r.calls().is_empty());
+    }
+}
+
+#[test]
+fn chat_failure_keeps_accepted_text_and_merges_only_safe_receipts() {
+    let head = json!({"choices":[{"delta":{"content":"Keep this."}}]});
+    let echo = json!({"tool_calls":[{"index":0,"id":"a","function":{"name":"speak","arguments":"{\"text\":\"error-secret\"}"}}]});
+    let bill = json!({"choices":[],"usage":{
+        "total_tokens":23,
+        "completion_tokens_details":{"reasoning_tokens":4,"message":"error-secret"},
+        "input_tokens_details":{"cached_tokens":0},
+        "prompt_tokens_details":{"cached_tokens":"error-secret"},
+        "message":"error-secret"
+    },"provider":"invalid label"});
+    for mut failure in [
+        json!({"error":{"message":"error-secret"}}),
+        json!({"choices":[{"delta":echo,"finish_reason":"error"}]}),
+        json!({"choices":[{"delta":echo,"finish_reason":"failed"}]}),
+        json!({"choices":[{"delta":echo,"finish_reason":"network_error"}]}),
+    ] {
+        failure["usage"] = json!({"cost":0.12,"message":"error-secret"});
+        for start in [Stream::default, Stream::openrouter] {
+            let s = events(start(), &[head.clone(), failure.clone(), bill.clone()]);
+            assert_eq!(
+                s.usage(),
+                Some(&json!({
+                    "cost":0.12,"total_tokens":23,
+                    "completion_tokens_details":{"reasoning_tokens":4},
+                    "input_tokens_details":{"cached_tokens":0}
+                }))
+            );
+            assert_eq!(s.provider(), None);
+            assert!(s.fragments().is_empty());
+            let r = s.finish(|_, _| true);
+            assert_eq!(r.terminal(), Terminal::Provider);
+            assert_eq!(r.text(), "Keep this.");
+            assert!(r.calls().is_empty());
+            assert!(!format!("{r:?}").contains("error-secret"));
+        }
+    }
+    let row = json!({"choices":[{"message":echo,"finish_reason":"network_error"}]});
+    let r = Stream::complete(row.to_string().as_bytes(), |_, _| true);
+    assert_eq!(r.terminal(), Terminal::Provider);
+    assert!(r.failed_dialogue().is_none());
 }

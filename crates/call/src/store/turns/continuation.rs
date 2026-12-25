@@ -118,7 +118,7 @@ impl Store {
     pub fn continue_with(
         &mut self,
         previous: &Attempt,
-        png: Option<Vec<u8>>,
+        png: Option<&mut Vec<u8>>,
     ) -> Result<Option<Attempt>> {
         if png
             .as_ref()
@@ -177,7 +177,7 @@ impl Store {
         self.0
             .execute("INSERT INTO request(turn) VALUES(?)", [previous.turn])?;
         Ok(Some(Attempt {
-            observation: png.map(attachments::Observation),
+            observation: png.map(|bytes| attachments::Observation(std::mem::take(bytes))),
             private: previous.private.clone(),
             generation: previous.generation.clone(),
             turn: previous.turn,
@@ -328,7 +328,11 @@ impl Attempt {
                             assistant["_private"] = json!(private.reasoning);
                         }
                         "anthropic" | "gemini" if !private.blocks.is_empty() => {
-                            assistant["_private"] = Value::Array(private.blocks.clone());
+                            let mut blocks = private.blocks.clone();
+                            if round.delivery.as_ref().is_some_and(|p| p.interrupted) {
+                                native::limit_dialogue(&mut blocks, &round.text);
+                            }
+                            assistant["_private"] = Value::Array(blocks);
                         }
                         _ => {}
                     }

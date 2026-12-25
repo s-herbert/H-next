@@ -832,6 +832,103 @@ fn moving_groups_preserves_member_order_history_and_the_original_revision() -> R
 }
 
 #[test]
+fn changing_staged_files_retires_completed_and_pending_previews() -> Result<()> {
+    let mut app = Scratch::new()?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("sample.jpg");
+    std::fs::write(&path, [0xff, 0xd8, 0xff, 0x11])?;
+    app.handle(Input::Compose("Look at this".into()))?;
+    app.handle(Input::Setup)?;
+    app.handle(Input::Preview)?;
+    wait_report(&mut app)?;
+    assert!(app.active.preview.contains("Look at this"));
+    app.handle(Input::Files(files::Action::Drop(path)))?;
+    settle_files(&mut app)?;
+    assert!(app.active.preview.is_empty());
+    app.handle(Input::Preview)?;
+    wait_report(&mut app)?;
+    assert!(app.active.preview.contains("[1 attached]"));
+    app.handle(Input::Preview)?;
+    assert!(app.inspection.is_some());
+    app.handle(Input::Files(files::Action::Remove(0)))?;
+    wait_report(&mut app)?;
+    assert!(app.active.preview.is_empty());
+    assert_eq!(app.composed(), "Look at this");
+    Ok(())
+}
+
+#[test]
+fn preview_matches_steer_files_sent_after_model_changes_and_expiry() -> Result<()> {
+    let mut app = Scratch::new()?;
+    app.handle(Input::Compose("Start".into()))?;
+    app.handle(Input::Send)?;
+    app.handle(Input::Pause)?;
+    // A file-only steer belongs to a request inside the reply. Later
+    // models can still receive both files.
+    for byte in [1, 2] {
+        app.active.files.push(("image/png".into(), vec![byte]));
+    }
+    app.handle(Input::Send)?;
+    app.handle(Input::Send)?;
+    app.handle(Input::Stop)?;
+
+    let server = TcpListener::bind(("127.0.0.1", 0))?;
+    app.handle(Input::Setup)?;
+    app.handle(Input::Prompt(Prompt::Expiry("2".into())))?;
+    app.handle(Input::Prompt(Prompt::SaveCall))?;
+    for change in [
+        Model::Set(Field::Provider, "mock".into()),
+        Model::Set(
+            Field::Destination,
+            format!("http://{}/chat", server.local_addr()?),
+        ),
+        Model::Transport(Transport::HttpJson),
+        Model::Plain(true),
+        Model::Set(Field::Model, "images".into()),
+        Model::Save,
+        Model::Set(Field::Model, "text".into()),
+        Model::TextOnly(true),
+        Model::Save,
+    ] {
+        app.handle(Input::Connection(change))?;
+    }
+    for (model, marker, images, labels) in [
+        (0, "User steer  [2 attached]", 2, 0),
+        (1, "User steer  [2 attachment labels only]", 0, 2),
+        (0, "User steer", 0, 0),
+    ] {
+        app.handle(Input::Connection(Model::Apply(model)))?;
+        app.handle(Input::Compose("Next".into()))?;
+        app.handle(Input::Preview)?;
+        wait_report(&mut app)?;
+        let steer = app
+            .active
+            .preview
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with("User steer"));
+        assert_eq!(steer, Some(marker), "{}", app.active.preview);
+        assert!(!app.active.preview.contains("data:image"));
+        app.handle(Input::Setup)?;
+        app.handle(Input::Send)?;
+        let mut socket = fixture_connection(&server);
+        let sent = read_request(&mut socket, "/chat", None)?["messages"].to_string();
+        assert_eq!(sent.matches("data:image/png;base64,").count(), images);
+        assert_eq!(sent.matches("[image attachment omitted]").count(), labels);
+        let response = r#"{"choices":[{"finish_reason":"stop","message":{"content":"OK"}}]}"#;
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+            response.len()
+        )?;
+        drain(&mut app);
+        assert_eq!(app.active.card.answer, "OK");
+        app.handle(Input::Setup)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn previews_stay_bound_to_the_draft_and_branch_across_reads_and_switches() -> Result<()> {
     let mut app = Scratch::new()?;
     let original = app.active.call;

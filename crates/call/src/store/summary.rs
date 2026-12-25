@@ -5,7 +5,7 @@ use super::{
     *,
 };
 use crate::{
-    chat::Response,
+    chat::{Response, Terminal},
     generation::{Charge, Settings},
     prompt::Route,
 };
@@ -24,6 +24,27 @@ pub struct SummaryReceipt {
     pub model: Option<String>,
     pub usage: Option<Value>,
     pub charge: Option<Charge>,
+}
+
+/// A retryable receipt owns no model request, private continuation or
+/// draft. The editor can show or discard the draft independently.
+pub struct PendingSummary {
+    id: Id,
+    terminal: Terminal,
+    provider: Option<String>,
+    model: Option<String>,
+    usage: Option<Value>,
+}
+impl PendingSummary {
+    pub fn new(id: Id, result: &Response) -> Self {
+        Self {
+            id,
+            terminal: result.terminal(),
+            provider: result.provider.clone(),
+            model: result.model.clone(),
+            usage: result.usage.clone(),
+        }
+    }
 }
 
 impl Store {
@@ -61,6 +82,11 @@ impl Store {
     }
 
     pub fn finish_summary(&mut self, id: Id, result: &Response) -> Result<()> {
+        self.save_summary_receipt(&PendingSummary::new(id, result))
+    }
+
+    pub fn save_summary_receipt(&mut self, result: &PendingSummary) -> Result<()> {
+        let id = result.id;
         let (protocol,settings):(String,String)=self.0.query_row(
             "SELECT json_extract(route,'$.protocol'),generation FROM summary_request WHERE id=? AND state='running'",
             [id],|r|Ok((r.get(0)?,r.get(1)?))
@@ -70,7 +96,7 @@ impl Store {
             .usage
             .as_ref()
             .and_then(|u| generation.charge(&protocol, u));
-        let state = format!("{:?}", result.terminal()).to_lowercase();
+        let state = format!("{:?}", result.terminal).to_lowercase();
         changed(self.0.execute(
             "UPDATE summary_request SET state=?,provider=?,model=?,usage=?,charge=?
             WHERE id=? AND state='running'",

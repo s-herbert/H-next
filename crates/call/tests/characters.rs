@@ -52,7 +52,7 @@ fn swap_keeps_placement_relative_to_the_target_and_reloads_only_marked_prompts()
             ..Default::default()
         },
     );
-    let pin = db.publish_prompt(&mut a.blocks[0])?;
+    let pin = db.publish_prompt(&mut a, 5)?;
     let foo1 = db.revise(foo, &a)?;
     let bar = db.new_preset("bar")?;
     let mut b = stack();

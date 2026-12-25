@@ -148,11 +148,22 @@ impl Review {
     pub fn running(&self) -> bool {
         self.pending.is_some()
     }
+    pub(super) fn preview(&self) -> Option<&str> {
+        let job = self.pending.as_ref()?;
+        let draft = job.stream.partial();
+        Some(
+            if !draft.is_empty() && job.settings.opening(draft) == Opening::Clear {
+                draft
+            } else {
+                "Waiting for the model…"
+            },
+        )
+    }
     fn back(&mut self, db: &Host) -> Result<bool> {
         if let Some(mut run) = self.pending.take() {
             run.worker.cancel_into(&mut run.stream);
-            let result = run.stream.abort(true);
-            db.run(move |h| h.db.finish_summary(run.id, &result))?;
+            let receipt = PendingSummary::new(run.id, &run.stream.abort(true));
+            db.run(move |h| h.finish_summary(receipt))?;
             return Ok(true);
         }
         if let Some(form) = self.instructions.as_mut() {
@@ -198,12 +209,9 @@ impl Review {
             } else {
                 result
             };
-            let id = *id;
+            let receipt = PendingSummary::new(*id, &result);
             self.pending = None;
-            let result = db.run(move |h| {
-                h.db.finish_summary(id, &result)?;
-                Ok(result)
-            })?;
+            db.run(move |h| h.finish_summary(receipt))?;
             if result.terminal() != Terminal::Complete || result.text().trim().is_empty() {
                 return Err(Error::Invalid(
                     "Summary failed. The existing draft is unchanged.",
@@ -227,13 +235,7 @@ impl Review {
         {
             return view;
         }
-        if let Some(job) = &self.pending {
-            let draft = job.stream.partial();
-            let partial = if !draft.is_empty() && job.settings.opening(draft) == Opening::Clear {
-                draft
-            } else {
-                "Waiting for the model…"
-            };
+        if let Some(partial) = self.preview() {
             return iced_widget::column![
                 text("Generating a draft"),
                 scrollable(text(partial)).height(Fill),
@@ -337,11 +339,10 @@ impl Scratch {
         } else {
             QuestState::Paused
         };
-        self.db
-            .run(move |h| h.db.transition(child, state, summary.as_deref()))?;
-        self.active.review = None;
         let next = self.take_view(parent)?;
-        self.switch_to(next)
+        self.switch_with(next, move |db| {
+            db.transition(child, state, summary.as_deref())
+        })
     }
     fn open_review(&mut self, target: Target) -> Result<()> {
         let view = &self.active;
@@ -361,10 +362,9 @@ impl Scratch {
             Target::Entry => {
                 let anchor = pair.ok_or(Error::Invalid("Choose a reply"))?.assistant;
                 if let Some(id) = self.db.run(move |h| h.db.quest_at(anchor))? {
-                    self.db
-                        .run(move |h| h.db.transition(id, QuestState::Active, None))?;
                     let next = self.take_view(id)?;
-                    return self.switch_to(next);
+                    return self
+                        .switch_with(next, move |db| db.transition(id, QuestState::Active, None));
                 }
                 (anchor, String::new(), false, false)
             }
@@ -384,7 +384,10 @@ impl Scratch {
                 } else {
                     pair.ok_or(Error::Invalid("Choose a reply"))?.assistant
                 };
-                let m = self.db.message(id)?;
+                let m = self.db.run(move |h| {
+                    h.check_reply_saved(id)?;
+                    h.db.message(id)
+                })?;
                 (id, m.text, m.hidden, false)
             }
         };
@@ -455,14 +458,20 @@ impl Scratch {
         } else {
             EntryTarget::Child(id)
         };
-        let child = self.db.run(move |h| {
-            h.db.commit_entry(target, &name, plan, (!full).then_some(summary.as_str()))
-        })?;
-        self.active.review = None;
+        plan.validate(&name)?;
+        let commit = move |db: &mut Store| {
+            db.commit_entry(target, &name, plan, (!full).then_some(summary.as_str()))
+        };
         if new {
+            let (saved, child) = self.prepare_switch(commit)?;
+            // The new anchor now exists even if the initial read fails.
+            // Re-entering it must not create a second child.
+            self.active.review = None;
             let view = self.take_view(child)?;
-            self.switch_to(view)?;
+            self.install_view(view, saved)?;
         } else {
+            self.db.run(move |h| commit(&mut h.db))?;
+            self.active.review = None;
             self.active.title = title;
         }
         Ok(())
@@ -476,6 +485,7 @@ impl Scratch {
                 if let Some(r) = &mut self.active.review
                     && r.back(&self.db)?
                 {
+                    self.db.refresh_storage(&mut self.state);
                     return Ok(());
                 }
                 self.active.review = None;
@@ -613,7 +623,10 @@ impl Scratch {
                         self.active.review = None;
                         return self.refresh(self.state.reply.unwrap());
                     }
-                    _ => self.db.run(move |h| h.db.edit(id, &text))?,
+                    _ => self.db.run(move |h| {
+                        h.check_reply_saved(id)?;
+                        h.db.edit(id, &text)
+                    })?,
                 }
             }
             _ => (),

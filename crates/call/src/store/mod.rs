@@ -10,12 +10,12 @@ mod profile;
 mod revisions;
 pub use profile::{CallLocation, CallState, CallSummary, Reader, Setup};
 mod summary;
-pub use summary::SummaryReceipt;
+pub use summary::{PendingSummary, SummaryReceipt};
 mod turns;
 pub use turns::{
-    AcceptedInput, Attempt, Attribution, Delivery, DraftInput, InputQueue, Inspection, Mode,
-    Offered, Plan, Progress, Provenance, Queued, RecordedEffect, ReplayCandidate, Source,
-    SpeechCut,
+    AcceptedInput, Attempt, Attribution, Delivery, Dispatch, DraftInput, InputQueue, Inspection,
+    Mode, Offered, PendingStop, Plan, Progress, Provenance, Queued, RecordedEffect,
+    ReplayCandidate, Source, SpeechCut,
 };
 mod portable;
 mod search;
@@ -207,6 +207,9 @@ impl Store {
           UPDATE effect SET state='skipped' WHERE state='proposed';",
         )?;
         tx.commit()?;
+        // A live owner retries failed journals between polls. SQLite's
+        // multi-second busy sleep would stall Stop and the audio feeder.
+        db.busy_timeout(std::time::Duration::ZERO)?;
         Ok(Self(db, Access::Writer(lock)))
     }
     pub fn new_call(&mut self, title: &str) -> Result<Id> {

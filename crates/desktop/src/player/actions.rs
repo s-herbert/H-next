@@ -200,12 +200,21 @@ impl Player {
     }
     /// Called only at handoff to the provider worker. A consumed grant
     /// cannot be used by a later round, retry, steer or resumed conversation.
-    pub fn consume(&mut self, data: Snapshot, route: &Route) -> Option<Vec<u8>> {
-        if self.granted(route)? != data.grant {
-            return None;
+    /// Keep the scoped bytes until the next request is actually recorded.
+    /// A retry rechecks the source, account and grant timeout.
+    pub fn continue_with(
+        &mut self,
+        db: &mut Store,
+        previous: &h_call::store::Attempt,
+        data: Option<&mut Snapshot>,
+    ) -> Result<Option<h_call::store::Attempt>> {
+        let eligible = data.filter(|d| self.granted(previous.route()) == Some(d.grant));
+        let granted = eligible.is_some();
+        let next = db.continue_with(previous, eligible.map(|d| &mut d.png))?;
+        if granted {
+            self.actions.grant = None;
         }
-        self.actions.grant = None;
-        Some(data.png)
+        Ok(next)
     }
     pub fn revoke_route(&mut self, changed: impl FnOnce(&Route) -> bool) {
         if self

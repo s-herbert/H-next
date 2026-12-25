@@ -67,6 +67,23 @@ struct Entry {
     progress_window: Option<u64>,
 }
 
+/// A validated slot with no visible events yet. Dropping it rolls back
+/// admission without altering the queue or consuming an identity.
+pub(crate) struct Reservation<'a> {
+    lane: &'a mut Lane,
+    entry: Entry,
+}
+impl Reservation<'_> {
+    pub(crate) fn commit(self) -> Batch {
+        let key = self.entry.key;
+        self.lane.sequence += 1;
+        self.lane.entries.push_back(self.entry);
+        self.lane.events.push(Event::Queued(key));
+        self.lane.advance(self.lane.now);
+        key
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Rejected {
     Capacity,
@@ -165,6 +182,15 @@ impl Lane {
         actions: &[Intent],
         deadline: u64,
     ) -> Result<Batch, Rejected> {
+        Ok(self.deferred(turn, count, actions, deadline)?.commit())
+    }
+    pub(crate) fn deferred(
+        &mut self,
+        turn: u64,
+        count: u16,
+        actions: &[Intent],
+        deadline: u64,
+    ) -> Result<Reservation<'_>, Rejected> {
         if count > 256 || actions.len() > 64 {
             return Err(Rejected::Capacity);
         }
@@ -183,7 +209,7 @@ impl Lane {
         turn: u64,
         steps: &[Option<Intent>],
         deadline: u64,
-    ) -> Result<Batch, Rejected> {
+    ) -> Result<Reservation<'_>, Rejected> {
         if steps.is_empty() || steps.len() > 64 {
             return Err(Rejected::Capacity);
         }
@@ -196,7 +222,7 @@ impl Lane {
         items: impl Iterator<Item = Option<Intent>>,
         ordered: bool,
         deadline: u64,
-    ) -> Result<Batch, Rejected> {
+    ) -> Result<Reservation<'_>, Rejected> {
         if self.entries.len() >= MAX_BATCHES {
             return Err(Rejected::Capacity);
         }
@@ -235,17 +261,16 @@ impl Lane {
                 index += 1;
             }
         }
-        self.sequence += 1;
-        self.entries.push_back(Entry {
-            key,
-            steps,
-            ordered,
-            deadline,
-            progress_window: None,
-        });
-        self.events.push(Event::Queued(key));
-        self.advance(self.now);
-        Ok(key)
+        Ok(Reservation {
+            lane: self,
+            entry: Entry {
+                key,
+                steps,
+                ordered,
+                deadline,
+                progress_window: None,
+            },
+        })
     }
 
     /// An ordinary reservation has a fixed deadline. A live call can instead
@@ -348,17 +373,6 @@ impl Lane {
         true
     }
 
-    /// A provisional speech job can fail while the model is still writing
-    /// the rest of a deferred response. Keep the captions, withhold effects.
-    pub(crate) fn suppress_after(&mut self, clip: Clip, why: Failure) -> bool {
-        if self.current() != Some(clip) {
-            return false;
-        }
-        let batch = self.entries.front_mut().unwrap();
-        self.events
-            .extend(batch.steps.drain(1..).map(|step| step.cancel(why)));
-        true
-    }
     fn discard_tail(&mut self, reason: Failure) {
         if let Some(e) = self.entries.front_mut()
             && e.ordered
@@ -373,6 +387,29 @@ impl Lane {
         while !self.entries.is_empty() {
             self.cancel(0, why)
         }
+    }
+    /// Remove executable steps immediately, even when the journal is
+    /// unavailable. Earlier, uncommitted observations still belong to
+    /// this turn. Unrelated historical speech remains exactly in place.
+    pub(crate) fn detach_turn(&mut self, turn: u64) -> Vec<Event> {
+        let events = self
+            .events
+            .extract_if(.., |event| {
+                let batch = match event {
+                    Event::Queued(b) | Event::Drained(b) => *b,
+                    Event::Submitted(c, _) | Event::Presented(c) | Event::Cancelled(c, _) => {
+                        c.batch
+                    }
+                    Event::Eligible(a) | Event::Dispatched(a) | Event::Settled(a, _) => a.batch,
+                };
+                batch.turn == turn
+            })
+            .collect();
+        let keep = self.events.len();
+        self.cancel_turn(turn, Failure::Interrupted);
+        // Stop settles the removed work in one database transaction.
+        self.events.truncate(keep);
+        events
     }
     pub(crate) fn cancel_turn(&mut self, turn: u64, why: Failure) {
         for i in (0..self.entries.len()).rev() {
@@ -454,6 +491,9 @@ impl Lane {
     }
     pub(crate) fn awaiting(&self, action: Action) -> bool {
         self.inflight == Some(action)
+    }
+    pub(crate) fn can_claim(&self, action: Action, now: u64) -> bool {
+        self.awaiting(action) && now < self.external_deadline
     }
     pub fn observe(&mut self, a: Action, success: bool) -> bool {
         if self.inflight != Some(a) {

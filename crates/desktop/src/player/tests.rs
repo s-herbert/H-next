@@ -145,8 +145,21 @@ fn device_synchronizes_separate_decks_and_never_resurrects_a_source() -> Result<
     advance(&mut p, &mut out, &mut dev, &mut db, 600, false)?;
     assert_eq!(p.view(&out.controls).decks[1].index, 1);
     assert!(p.view(&out.controls).decks[1].running);
+    let previous = p.view(&out.controls).decks[1].position;
+    assert!(previous > 0);
     dev.disconnect();
     assert!(out.poll(dev.1, true).is_err());
+    p.reprime(&out.controls, dev.1);
+    let mut replacement = Fake::attach(&mut out, 44_100);
+    replacement.1 = dev.1;
+    assert_eq!(p.view(&out.controls).decks[1].position, previous);
+    advance(&mut p, &mut out, &mut replacement, &mut db, 300, false)?;
+    let next = p.view(&out.controls);
+    assert_eq!(next.decks[1].index, 1);
+    assert!(next.decks[1].position > previous && next.decks[1].position - previous < 350_000);
+    assert!(!next.decks[0].running && !next.decks[2].running);
+    replacement.disconnect();
+    assert!(out.poll(replacement.1, true).is_err());
     p.lost(&out.controls);
     assert!(!p.needs_device());
     p.leave(&mut db, &out.controls)?;
@@ -274,10 +287,12 @@ fn rapid_seeks_never_reveal_the_previous_picture_or_samples() -> Result<()> {
         p.change(call, 0, Stop, &out, dev.1)?;
         assert!(!p.current(call, epoch));
         assert!(p.view(&out.controls).picture.is_none());
-        let mut block = [0_f32; 960];
+        let mut block = [0_f32; 2880];
         dev.write(&mut block, 14_000_000);
         out.poll(dev.1, true)?;
-        assert!(block.iter().all(|s| *s == 0.));
+        // A declick tail may use the previous level for 20 ms. It may
+        // neither dequeue old source frames nor advance the new clock.
+        assert!(block[1920..].iter().all(|s| *s == 0.));
         assert_eq!(dev.video_span(), (out.controls.epoch(VIDEO), 0, 0));
         assert_eq!(out.device.as_mut().unwrap().port(VIDEO).position(), 0);
     }
@@ -293,5 +308,34 @@ fn rapid_seeks_never_reveal_the_previous_picture_or_samples() -> Result<()> {
         ages[94], ages[99]
     );
     assert!(ages[94] <= 40_000 + 16_667);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn an_unsaved_playlist_stays_with_its_call_without_a_retry_every_tick() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("lists.sqlite");
+    let mut db = Store::create(&path)?;
+    let one = db.new_call("one")?;
+    let two = db.new_call("two")?;
+    let mut p = Player::default();
+    let mut out = Output::new(Gates::new(), Instant::now());
+    p.open(&db, one)?;
+    p.change(one, 1, Command::Volume(750), &out, 0)?;
+    let lock = crate::block_writes(&path)?;
+    assert!(p.tick(&mut db, &mut out, 0, false).is_err());
+    assert!(p.save_pending());
+    p.tick(&mut db, &mut out, SECOND / 2, false)?;
+    assert!(p.leave(&mut db, &out.controls).is_err());
+    assert!(!p.active());
+    assert!(p.open(&db, two).is_err());
+    drop(lock);
+    p.tick(&mut db, &mut out, SECOND, false)?;
+    assert!(!p.save_pending());
+    p.leave(&mut db, &out.controls)?;
+    p.open(&db, two)?;
+    assert_ne!(p.view(&out.controls).decks[1].volume, 750);
+    assert_eq!(db.playlist(one, 1)?.level, 750);
     Ok(())
 }

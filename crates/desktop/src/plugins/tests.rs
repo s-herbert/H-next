@@ -15,6 +15,236 @@ fn wait(rack: &mut Rack, db: &mut Store, out: &mut Output, fake: &mut Fake) -> R
     }
     Ok(())
 }
+
+// At 48 kHz a revoked owner can leave only a 240-frame taper of
+// the last stereo value. It cannot keep oscillating or advance its clock.
+fn assert_revoked(out: &Output, fake: &mut Fake) {
+    let at = out.controls.pair_samples();
+    assert!(!out.controls.has_pair() && !out.controls.pending_pair());
+    let mut block = [[1.; 2]; 480];
+    fake.write(block.as_flattened_mut(), 0);
+    for (i, stereo) in block.iter().enumerate() {
+        let remaining = 239usize.saturating_sub(i) as f32 / 239.;
+        for c in 0..2 {
+            assert!((stereo[c] - block[0][c] * remaining).abs() < 1e-7);
+        }
+    }
+    assert!(block[239..].iter().all(|v| *v == [0.; 2]));
+    fake.write(block.as_flattened_mut(), 0);
+    assert!(block.iter().all(|v| *v == [0.; 2]));
+    assert_eq!(out.controls.pair_samples(), at);
+    assert!(!out.controls.has_pair());
+}
+
+fn package() -> Package {
+    serde_json::from_value(json!({
+        "fingerprint": "a".repeat(64),
+        "manifest": {
+            "format": 1, "sdk_min": 1, "sdk_max": 1,
+            "id": "tone", "version": "1", "label": "Tone", "summary": "Test",
+            "capabilities": ["stereo_pair"],
+            "tools": [
+                {"name":"play", "description":"Start", "fields":{}},
+                {"name":"stop", "description":"Stop", "fields":{}}
+            ],
+            "controls": [{"label":"Start", "tool":"play", "args":{}}],
+            "stop": {"tool":"stop", "fade_ms": 400}
+        }
+    }))
+    .unwrap()
+}
+
+#[test]
+fn unreadable_catalog_stays_off_and_intact_until_explicit_reset() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = Store::create(&dir.path().join("state.sqlite"))?;
+    let root = dir.path().join("plugins");
+    let rt = tokio::runtime::Builder::new_current_thread().build()?;
+    let gates = Gates::new();
+    db.prefer("plugin_gain.tone", &410)?;
+    for damaged in [
+        json!(null),
+        json!({"installed":{}, "enabled":"missing"}),
+        json!({"installed":{"wrong":package()}, "enabled":"wrong"}),
+        json!({"installed":{"tone":package()}, "enabled":"tone", "new_format":true}),
+    ] {
+        db.prefer("plugins", &damaged)?;
+        let mut rack = Rack::open(&mut db, root.clone(), &rt, &gates);
+        let view = rack.view(&gates, false);
+        assert!(view.catalog_unavailable && view.problem.is_some());
+        assert!(!rack.polling() && rack.entries().is_empty());
+        assert!(rack.register(&mut db, package()).is_err());
+        assert!(rack.enable(&mut db, &rt, &gates, "tone").is_err());
+        assert!(rack.uninstall(&mut db, "tone", true).is_err());
+        assert!(rack.retry_disable(&mut db).is_err());
+        assert_eq!(db.preference::<Value>("plugins")?, Some(damaged));
+        rack.reset_catalog(&mut db)?;
+        assert!(rack.view(&gates, false).problem.is_none());
+        assert_eq!(db.preference::<u32>("plugin_gain.tone")?, Some(410));
+        rack.register(&mut db, package())?;
+        assert!(rack.reset_catalog(&mut db).is_err());
+        assert!(Catalog::load(&db)?.enabled.is_none());
+    }
+    // A list that became readable again must never be discarded.
+    db.prefer("plugins", &json!(false))?;
+    let mut rack = Rack::open(&mut db, root, &rt, &gates);
+    db.prefer(
+        "plugins",
+        &json!({"installed":{"tone":package()},"enabled":null}),
+    )?;
+    assert!(rack.reset_catalog(&mut db).is_err());
+    assert!(Catalog::load(&db)?.installed.contains_key("tone"));
+    Ok(())
+}
+
+#[test]
+fn failed_enable_keeps_gain_and_permissions_unchanged_and_forget_is_exact() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("state.sqlite");
+    let mut db = Store::create(&path)?;
+    let rt = tokio::runtime::Builder::new_current_thread().build()?;
+    let mut out = Output::new(Gates::new(), Instant::now());
+    let mut fake = Fake::attach(&mut out, 48_000);
+    let root = dir.path().join("plugins");
+    let mut rack = Rack::open(&mut db, root.clone(), &rt, &out.controls);
+    rack.register(&mut db, package())?;
+    db.prefer("plugin_gain.tone", &150)?;
+    db.prefer("plugin_gain.tones", &670)?;
+    db.prefer("plugin_generation", &0)?;
+    assert!(rack.enable(&mut db, &rt, &out.controls, "tone").is_err());
+    assert_eq!(rack.gain, 1000);
+    assert!(!rack.polling() && rack.entries().is_empty());
+    assert!(rack.catalog()?.enabled.is_none());
+    assert!(Catalog::load(&db)?.enabled.is_none());
+    // The callback must keep its old gain too.
+    out.device
+        .as_mut()
+        .unwrap()
+        .tune([200., 210.], 0.1, 0, None)?;
+    let mut samples = [0.; 4_800];
+    fake.write(&mut samples, 0);
+    assert!(samples[3_840..].iter().any(|x| x.abs() > 0.09));
+    out.controls.revoke_pair();
+    rack.uninstall(&mut db, "tone", false)?;
+    assert_eq!(db.preference::<u32>("plugin_gain.tone")?, Some(150));
+    rack.register(&mut db, package())?;
+    rack.uninstall(&mut db, "tone", true)?;
+    drop(db);
+    let mut db = Store::reopen(&path)?;
+    let rack = Rack::open(&mut db, root, &rt, &out.controls);
+    assert!(rack.installed().is_empty());
+    assert_eq!(db.preference::<u32>("plugin_gain.tone")?, None);
+    assert_eq!(db.preference::<u32>("plugin_gain.tones")?, Some(670));
+    Ok(())
+}
+
+#[test]
+fn failed_startup_clears_saved_permission_without_dropping_the_package() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = Store::create(&dir.path().join("state.sqlite"))?;
+    let rt = tokio::runtime::Builder::new_current_thread().build()?;
+    let gates = Gates::new();
+    db.prefer(
+        "plugins",
+        &json!({"installed":{"tone":package()}, "enabled":"tone"}),
+    )?;
+    db.prefer("plugin_gain.tone", &"invalid")?;
+    let rack = Rack::open(&mut db, dir.path().join("plugins"), &rt, &gates);
+    assert!(!rack.polling() && rack.view(&gates, false).problem.is_some());
+    assert_eq!(rack.installed(), vec![package()]);
+    assert!(Catalog::load(&db)?.enabled.is_none());
+    Ok(())
+}
+
+#[cfg(windows)]
+use crate::block_writes;
+
+#[cfg(windows)]
+#[test]
+#[ignore = "real child and simulated output with a locked disposable SQLite WAL"]
+fn write_failure_never_publishes_an_install_or_keeps_a_disabled_worker_alive() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("state.sqlite");
+    let root = dir.path().join("plugins");
+    let mut db = Store::create(&path)?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(1)
+        .build()?;
+    let mut out = Output::new(Gates::new(), Instant::now());
+    let mut fake = Fake::attach(&mut out, 48_000);
+    let mut rack = Rack::open(&mut db, root.clone(), &rt, &out.controls);
+    let pkg = Review::read(fixture())?.install(&root)?;
+    let lock = block_writes(&path)?;
+    assert!(rack.register(&mut db, pkg.clone()).is_err());
+    drop(lock);
+    assert!(rack.installed().is_empty() && Catalog::load(&db)?.installed.is_empty());
+    rack.register(&mut db, pkg.clone())?;
+    rack.enable(&mut db, &rt, &out.controls, "binaural")?;
+    wait(&mut rack, &mut db, &mut out, &mut fake)?;
+    let owner = rack.current().unwrap();
+    rack.set_gain(&mut db, &out.controls, owner, 670)?;
+    rack.apply(
+        owner,
+        "play_binaural",
+        json!({"preset":"theta"}),
+        None,
+        &mut out,
+        fake.1,
+    )?;
+    wait(&mut rack, &mut db, &mut out, &mut fake)?;
+    assert!(out.controls.has_pair());
+    let action = Action {
+        batch: h_call::lane::Batch {
+            session: 1,
+            turn: 42,
+            sequence: 1,
+        },
+        id: 8,
+        activation: owner,
+        scene: None,
+    };
+    rack.apply(
+        owner,
+        "stop_binaural",
+        json!({}),
+        Some(action),
+        &mut out,
+        fake.1,
+    )?;
+    assert!(out.controls.pending_pair());
+    let lock = block_writes(&path)?;
+    assert!(rack.set_gain(&mut db, &out.controls, owner, 10).is_err());
+    assert_eq!(rack.view(&out.controls, false).gain, 670);
+    assert!(rack.disable(&mut db, &out.controls, owner).is_err());
+    drop(lock);
+    let view = rack.view(&out.controls, false);
+    assert!(view.disable_unsaved && view.problem.is_some());
+    assert!(rack.current().is_none() && rack.entries().is_empty());
+    assert_revoked(&out, &mut fake);
+    let events = rack.events();
+    assert_eq!(events.revoked, Some(owner));
+    assert!(matches!(events.delivery, Some((a, false, _)) if a == action));
+    assert!(rack.catalog()?.enabled.is_none());
+    assert_eq!(Catalog::load(&db)?.enabled.as_deref(), Some("binaural"));
+    rack.retry_disable(&mut db)?;
+    assert!(rack.view(&out.controls, false).problem.is_none());
+    assert!(Catalog::load(&db)?.enabled.is_none());
+    rack.shutdown(&out.controls);
+    let lock = block_writes(&path)?;
+    assert!(rack.uninstall(&mut db, "binaural", true).is_err());
+    drop(lock);
+    assert_eq!(rack.installed(), vec![pkg.clone()]);
+    assert_eq!(db.preference::<u32>("plugin_gain.binaural")?, Some(670));
+    pkg.verify(&root)?;
+    drop(db);
+    let mut db = Store::reopen(&path)?;
+    let rack = Rack::open(&mut db, root, &rt, &out.controls);
+    assert!(!rack.polling());
+    assert_eq!(rack.installed(), vec![pkg]);
+    Ok(())
+}
+
 #[test]
 #[ignore = "build the reviewed package with tools/package-binaurals.ps1 first"]
 fn reviewed_bytes_only_no_paths_changed_code_or_duplicate_entries() -> Result<()> {
@@ -141,7 +371,8 @@ fn lifecycle_stereo_levels_pause_fade_crash_and_reinstall() -> Result<()> {
     assert!(rack.hold(&out.controls, first + 1, false).is_err());
     out.controls.pause(true);
     fake.write(&mut samples, 0);
-    assert_eq!(max(&samples), 0.);
+    assert!(max(&samples[..38_400]) > 0.001);
+    assert_eq!(max(&samples[38_400..]), 0.);
     assert_eq!(before, out.controls.pair_samples());
     out.controls.pause(false);
     fake.write(&mut samples[..960], 0);
@@ -184,8 +415,7 @@ fn lifecycle_stereo_levels_pause_fade_crash_and_reinstall() -> Result<()> {
             .is_some()
     );
     assert!(!out.controls.pair_held() && !out.controls.has_pair());
-    fake.write(&mut samples[..960], 0);
-    assert_eq!(max(&samples[..960]), 0.);
+    assert_revoked(&out, &mut fake);
     rack.apply(
         first,
         "play_binaural",
@@ -203,8 +433,7 @@ fn lifecycle_stereo_levels_pause_fade_crash_and_reinstall() -> Result<()> {
         assert!(Instant::now() < until);
         thread::sleep(Duration::from_millis(4));
     }
-    fake.write(&mut samples, 0);
-    assert_eq!(max(&samples), 0.);
+    assert_revoked(&out, &mut fake);
     assert_eq!(rack.events().revoked, Some(first));
     assert!(rack.entries().is_empty());
     assert!(rack.view(&out.controls, false).problem.is_some());

@@ -276,3 +276,6 @@ fn erase_call_with_live_deck_before_returning_to_the_previous_draft() -> Result<
     assert!(!app.state.media.active && app.state.media.picture.is_none());
     Ok(())
 }
+
+#[cfg(windows)]
+mod writes;

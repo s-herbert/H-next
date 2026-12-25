@@ -4,6 +4,37 @@ use super::*;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 
+/// A provider can return ordinary dialogue interleaved with signed
+/// thinking and calls. Its original text blocks cannot outrank a steer.
+/// Keep matching fragments in place and splice in the displayed remainder
+/// at the first differing fragment (e.g. a normalized caption).
+pub(super) fn limit_dialogue(blocks: &mut Vec<Value>, mut shown: &str) {
+    blocks.retain_mut(|block| {
+        if block["thought"] == true {
+            return true;
+        }
+        let Some(Value::String(text)) = block.get_mut("text") else {
+            return true;
+        };
+        if let Some(rest) = shown.strip_prefix(text.as_str()) {
+            shown = rest;
+            return true;
+        }
+        if !shown.is_empty() {
+            shown.clone_into(text);
+            shown = "";
+            return true;
+        }
+        // A Gemini signature may occupy a part of its own. Retain its
+        // original position even when none of this part was presented.
+        if block.get("thoughtSignature").is_some() {
+            block.as_object_mut().unwrap().remove("text");
+            return true;
+        }
+        false
+    });
+}
+
 fn data(part: &Value) -> Result<(&str, &str)> {
     let invalid = || Error::Invalid("Invalid attached data");
     let uri = part[part["type"].as_str().ok_or_else(invalid)?]["url"]

@@ -1,0 +1,5 @@
+[env]
+# The bundled SQLite Win32 VFS otherwise sleeps for up to 1.375 s per
+# failed I/O, independently of busy_timeout. Let the call controller
+# schedule retries between ticks so it can still service Stop and audio.
+LIBSQLITE3_FLAGS = "SQLITE_WIN32_IOERR_RETRY=1 SQLITE_WIN32_IOERR_RETRY_DELAY=1"

@@ -1,6 +1,9 @@
 //! Single off-window owner of the profile and playback clock.
 //! Commands are serialized. A stalled subscriber cannot stall publication.
 mod guidance;
+mod journal;
+mod turn;
+use journal::{Journal, Receipt};
 mod urgent;
 use crate::provider::{self, Access, Connection, Packet, Prepared, Providers, Worker};
 use crate::timing::Event as Timing;
@@ -67,8 +70,19 @@ pub(crate) struct Snapshot {
     pub replay: Option<Id>,
     pub waiting: Vec<Id>,
     pub status: String,
+    pub notice: Option<&'static str>,
+    pub unsaved_reply: Option<(Id, Arc<str>)>,
+    pub saving: bool,
+    save_error: Option<Arc<str>>,
 }
 impl Snapshot {
+    pub fn storage_status(&self) -> Option<&str> {
+        self.saving.then(|| {
+            self.save_error
+                .as_deref()
+                .unwrap_or("Waiting for storage. Keep this profile open while saving.")
+        })
+    }
     // The stage and UI can read the same caption many times between
     // words. Only replace the allocation when the revealed text changes.
     fn reveal(&mut self, shown: &str) {
@@ -129,6 +143,8 @@ struct Live {
     access: Access,
     attempt: Attempt,
     worker: Option<Worker>,
+    terminal: Option<turn::Received>,
+    unissued: Option<h_call::lane::Action>,
     rejected: Option<u16>,
     stream: Stream,
     clock: CaptionClock,
@@ -147,6 +163,7 @@ pub(crate) struct Engine {
     _dir: Option<tempfile::TempDir>,
     origin: Instant,
     live: Option<Live>,
+    journal: Journal,
     providers: Providers,
     #[cfg(test)]
     pub model_list_url: Option<reqwest::Url>,
@@ -167,7 +184,7 @@ pub(crate) struct Engine {
 }
 fn session() -> u64 {
     use std::hash::BuildHasher;
-    std::collections::hash_map::RandomState::new().hash_one(crate::scratch::stamp())
+    std::collections::hash_map::RandomState::new().hash_one(crate::timing::stamp())
 }
 impl Engine {
     fn new(profile: Option<&crate::profile::Profile>) -> Result<Self> {
@@ -213,6 +230,7 @@ impl Engine {
             #[cfg(test)]
             model_list_url: None,
             live: None,
+            journal: Default::default(),
             playback: Playback::new(session(), false),
             queue: InputQueue::default(),
             returned: None,
@@ -240,7 +258,22 @@ impl Engine {
     }
     #[cfg(test)]
     pub fn fake_output(&mut self) -> crate::output::Fake {
-        crate::output::Fake::attach(&mut self.output, 48_000)
+        crate::output::Fake::attach_live(&mut self.output, 48_000)
+    }
+    #[cfg(test)]
+    pub fn elapse_while_paused(&mut self, elapsed: Duration) -> Result<()> {
+        assert!(self.snapshot.paused);
+        let now = self.now() + elapsed.as_nanos() as u64;
+        self.playback.tick(&mut self.db, now)
+    }
+    #[cfg(test)]
+    pub fn restore_output(&mut self, rate: u32) -> Result<crate::output::Fake> {
+        if !self.output.recovering() || self.output.device.is_some() {
+            return Err(Error::Invalid("Expected a dropped route"));
+        }
+        let mut driver = crate::output::Fake::attach(&mut self.output, rate);
+        driver.1 = self.now();
+        Ok(driver)
     }
     #[cfg(test)]
     pub fn fixture_speech(&mut self, url: String) -> crate::output::Fake {
@@ -282,8 +315,7 @@ impl Engine {
     pub fn media(&mut self, call: Id, slot: usize, cmd: crate::player::Command) -> Result<()> {
         let now = self.now();
         self.player.change(call, slot, cmd, &self.output, now)?;
-        self.player
-            .tick(&mut self.db, &mut self.output, now, self.snapshot.paused)?;
+        self.tick_player(now);
         self.sync();
         Ok(())
     }
@@ -330,7 +362,8 @@ impl Engine {
         Ok(())
     }
     pub fn observations(&self) -> Observations {
-        let mut o = crate::scratch::live();
+        let mut o = Observations::default();
+        o.values.insert("user".into(), "You".into());
         #[cfg(feature = "media")]
         self.player.context(
             &mut o,
@@ -339,7 +372,7 @@ impl Engine {
                 .as_ref()
                 .is_some_and(|(mode, _)| mode == "fullscreen"),
         );
-        if let Ok((weekday, time)) = self.db.local_clock(crate::scratch::stamp()) {
+        if let Ok((weekday, time)) = self.db.local_clock(crate::timing::stamp()) {
             o.values.insert("weekday".into(), weekday);
             o.values.insert("time".into(), time);
         }
@@ -421,6 +454,7 @@ impl Engine {
             self.snapshot.clear_line();
         }
         self.snapshot.status.clear();
+        self.snapshot.notice = None;
         let stream = provider::decoder(&worker.protocol);
         self.live = Some(Live {
             #[cfg(feature = "media")]
@@ -429,6 +463,8 @@ impl Engine {
             attempt: a,
             offer,
             worker: Some(worker),
+            terminal: None,
+            unissued: None,
             rejected: None,
             access,
             stream,
@@ -459,6 +495,11 @@ impl Engine {
             if self.live.as_ref().map(|r| r.call) != Some(call) {
                 return Err(Error::Invalid("wrong call"));
             }
+            // Keep the editor and any queued text intact during a
+            // prolonged outage, including a second Enter to steer.
+            if self.snapshot.save_error.is_some() {
+                self.check_send()?;
+            }
             if let Some(token) = ticket {
                 // Reject an incompatible steer before consuming the ticket,
                 // stopping speech or closing the current connection.
@@ -481,11 +522,12 @@ impl Engine {
                     .queue
                     .take(turn, token)
                     .ok_or(Error::Invalid("stale input"))?;
-                if let Some(text) = expanded {
-                    steer.text = text;
-                }
+                let original = expanded.map(|text| std::mem::replace(&mut steer.text, text));
                 self.snapshot.ticket = None;
-                self.interrupt(Some(&steer))?;
+                if let Err(error) = self.interrupt(Some((steer, original))) {
+                    self.sync();
+                    return Err(error);
+                }
             } else {
                 let ticket = self.queue.queue(turn, draft)?;
                 if let Err(e) = self.db.stage_queue(call, self.queue.pending().unwrap()) {
@@ -561,6 +603,7 @@ impl Engine {
         instruction: &str,
         name: &str,
     ) -> Result<(Id, Worker, h_call::generation::Settings)> {
+        self.check_send()?;
         let plan = self.ensure_bound(call)?;
         if plan.route != expected.route || plan.revision != expected.revision {
             return Err(Error::Invalid("The summary destination changed"));
@@ -626,13 +669,9 @@ impl Engine {
         );
         let prepared =
             Providers::prepare_summary(&plan.route, &cfg.generation, &instructions, &transcript)?;
-        let id = self.db.begin_summary(
-            call,
-            source,
-            &plan,
-            &cfg.generation,
-            crate::scratch::stamp(),
-        )?;
+        let id =
+            self.db
+                .begin_summary(call, source, &plan, &cfg.generation, crate::timing::stamp())?;
         Ok((id, self.providers.start(&access, prepared), cfg.generation))
     }
     pub fn resend(&mut self, call: Id, id: Id, text: &str, include: bool) -> Result<Snapshot> {
@@ -684,13 +723,14 @@ impl Engine {
                 current.offer.tools.remove(&name);
                 let ids = self.db.pending_actions(current.attempt.request, &name)?;
                 if !ids.is_empty() {
-                    let cancelled = self
+                    if let Some(action) = self
                         .plugins
-                        .withdraw(&self.output.controls, |a| ids.contains(&a.id));
-                    self.playback.withdraw(&mut self.db, &ids)?;
-                    if let Some(a) = cancelled {
-                        self.db.withdraw_dispatch(a)?;
+                        .withdraw(&self.output.controls, |a| ids.contains(&a.id))
+                    {
+                        current.unissued = Some(action);
                     }
+                    self.playback.withdraw(&mut self.db, &ids)?;
+                    self.save_withdrawal()?;
                 }
             }
         }
@@ -708,6 +748,7 @@ impl Engine {
         Ok(tools)
     }
     fn accept(&mut self, call: Id, input: AcceptedInput<'_>) -> Result<()> {
+        self.check_send()?;
         // Reserve a lane slot before admitting or paying for any new
         // turn, including a typed draft just promoted out of the queue.
         if self.playback.queued().count() >= h_call::lane::MAX_BATCHES {
@@ -726,14 +767,11 @@ impl Engine {
         let mut ledger = offer.ledger();
         ledger.generation = cfg.generation;
         let live = self.observations();
-        let (attempt, body) = self.db.accept_turn(
-            call,
-            input,
-            &live,
-            crate::scratch::stamp(),
-            ledger,
-            |turn| Providers::prepare(turn, &offer, &access),
-        )?;
+        let (attempt, body) =
+            self.db
+                .accept_turn(call, input, &live, crate::timing::stamp(), ledger, |turn| {
+                    Providers::prepare(turn, &offer, &access)
+                })?;
         for action in offer.tools.values().filter(|t| t.activation != 0) {
             self.playback.activate(action.activation)
         }
@@ -766,8 +804,8 @@ impl Engine {
         self.snapshot.ticket = None;
         Ok(input)
     }
-    fn interrupt(&mut self, steer: Option<&DraftInput>) -> Result<()> {
-        let Some(r) = self.live.as_mut() else {
+    fn interrupt(&mut self, steer: Option<(DraftInput, Option<String>)>) -> Result<()> {
+        let Some(mut live) = self.live.take() else {
             return Ok(());
         };
         self.output.controls.timing.record(if steer.is_some() {
@@ -775,45 +813,83 @@ impl Engine {
         } else {
             Timing::Stop
         });
-        let withdrawn = self
-            .plugins
-            .interrupt(r.attempt.turn as u64, &self.output.controls);
+        let withdrawn = live.unissued.or_else(|| {
+            self.plugins
+                .interrupt(live.attempt.turn as u64, &self.output.controls)
+        });
         let replaying = self.playback.replaying().is_some();
         if !replaying {
             self.voice.interrupt(&self.output, &mut self.playback);
         }
-        if let Some(mut worker) = r.worker.take() {
-            worker.cancel_into(&mut r.stream);
+        if let Some(mut worker) = live.worker.take() {
+            worker.cancel_into(&mut live.stream);
         }
+        let measured = live.terminal.take().and_then(|terminal| {
+            // Terminal received while storage was unavailable. Preserve
+            // its fragments and usage without authorizing the batch. A
+            // failed preview has already surrendered its audio clock, so
+            // this receipt is the last evidence of what was spoken.
+            live.stream = Stream::cancelled_json(terminal.response);
+            terminal.failed
+        });
         #[cfg(feature = "media")]
-        self.player.revoke(&r.offer.media);
-        if let Some(action) = withdrawn {
-            self.db.withdraw_dispatch(action)?;
-        }
-        let next = self.playback.cut(
-            &mut self.db,
-            &r.attempt,
-            &r.stream,
-            if replaying {
-                ""
-            } else {
-                &self.snapshot.caption
-            },
-            steer,
-        )?;
-        let call = r.call;
-        let offer = r.offer.clone();
-        let access = r.access.clone();
-        self.live = None;
+        self.player.revoke(&live.offer.media);
         self.snapshot.active = None;
-        self.snapshot.completed = Arc::default();
-        if !replaying {
-            self.snapshot.clear_line();
-        }
-        if let Some(a) = next {
-            self.again(call, a, offer, access)?;
+        let completed = std::mem::take(&mut self.snapshot.completed);
+        let progress = if replaying {
+            measured.unwrap_or_default()
         } else {
-            self.snapshot.status = "Interrupted".into();
+            let progress =
+                measured.unwrap_or_else(|| Progress::from(self.snapshot.caption.as_ref()));
+            self.snapshot.clear_line();
+            progress
+        };
+        let mut problem = None;
+        if let Some((mut steer, original)) = steer {
+            let result = (|| {
+                if let Some(action) = withdrawn {
+                    self.playback.record_withdrawal(&mut self.db, action)?;
+                }
+                // interrupt() may have just collected an audio callback
+                // acknowledgment. Journal it before freezing the steered
+                // history, even if the last automatic save hit a lock.
+                self.collect_plugin_events()?;
+                self.save_results()?;
+                self.playback.cut(
+                    &mut self.db,
+                    &live.attempt,
+                    &live.stream,
+                    progress.clone(),
+                    Some(&steer),
+                )
+            })();
+            match result {
+                Ok(Some(next)) => return self.again(live.call, next, live.offer, live.access),
+                Ok(None) => return Ok(()),
+                Err(error) => {
+                    // The cut rolled back. Even a successful fallback Stop
+                    // still owes the editor the original, unexpanded draft.
+                    if let Some(raw) = original {
+                        steer.text = raw;
+                    }
+                    self.returned = Some(steer);
+                    self.snapshot.returned = true;
+                    problem = Some(error);
+                }
+            }
+        }
+        debug_assert!(self.journal.stopped.is_none());
+        let mut stop = self
+            .playback
+            .end_turn(live.attempt, live.stream, progress, withdrawn);
+        self.snapshot.status = "Interrupted".into();
+        if let Err(error) = stop.save(&mut self.db) {
+            self.snapshot.unsaved_reply = Some((stop.reply(), stop.visible(&completed).into()));
+            self.journal.stopped = Some(Box::new(stop));
+            self.retry(self.now(), &error);
+        }
+        if let Some(error) = problem {
+            return Err(error);
         }
         Ok(())
     }
@@ -825,11 +901,11 @@ impl Engine {
             self.skip()?;
             return Ok(None);
         }
-        let recalled = self.stop_active()?;
-        self.tick()?;
+        let recalled = self.stop_active();
+        self.tick();
         Ok(recalled)
     }
-    fn stop_active(&mut self) -> Result<Option<DraftInput>> {
+    fn stop_active(&mut self) -> Option<DraftInput> {
         self.snapshot.series = None;
         let recalled = self.snapshot.active.and_then(|(turn, _)| {
             self.snapshot
@@ -837,39 +913,66 @@ impl Engine {
                 .take()
                 .and_then(|t| self.queue.take(turn, t))
         });
-        self.interrupt(None)?;
-        self.stop_turn.store(0, Ordering::Release);
-        if self.playback.paused() && self.playback.replaying().is_none() {
-            // Stopping a turn cannot restart a separately playing deck.
-            self.set_holds(self.snapshot.paused && self.snapshot.ongoing, false)?;
+        // All Stop writes are deferred on error. Only a steer can fail.
+        if let Err(error) = self.interrupt(None) {
+            self.snapshot.status = error.to_string();
         }
-        Ok(recalled)
+        self.stop_turn.store(0, Ordering::Release);
+        if self.playback.paused()
+            && self.playback.replaying().is_none()
+            && let Err(error) = self.set_holds(self.snapshot.paused && self.snapshot.ongoing, false)
+        {
+            self.retry(self.now(), &error);
+        }
+        recalled
     }
     pub fn leave(&mut self) -> Result<Option<DraftInput>> {
         self.after.clear();
         self.plugins.silence(&self.output.controls);
-        self.plugin_events()?;
+        // Do all teardown before returning a persistence error. In
+        // particular, an unsaved playlist must not leave speech running.
+        let plugin = self.plugin_events();
         #[cfg(feature = "media")]
-        self.player.leave(&mut self.db, &self.output.controls)?;
-        let draft = self.stop_active()?.or_else(|| self.returned());
+        let media = self.player.leave(&mut self.db, &self.output.controls);
+        #[cfg(feature = "media")]
+        if let Err(error) = &media {
+            self.playlist_failed(self.now(), error);
+        }
+        #[cfg(not(feature = "media"))]
+        let media = Ok(());
+        let draft = self.stop_active().or_else(|| self.returned());
         self.voice.cancel(&self.output);
         let muted = self.playback.muted();
         self.playback = Playback::new(session(), false);
         self.playback.mute(muted);
         let settings = &self.voice.settings;
-        self.playback
-            .configure(settings.enabled && settings.autoplay, settings.enabled)?;
+        let configure = self
+            .playback
+            .configure(settings.enabled && settings.autoplay, settings.enabled);
         self.output.controls.pause(false);
         self.output.controls.hold(VOICE, false);
         self.motion.hold(self.now(), false);
         self.output
             .controls
             .set_effect(h_call::voice_fx::Preset::Off);
-        self.after.clear();
         self.snapshot = Snapshot {
             caption_hidden: self.snapshot.caption_hidden,
+            unsaved_reply: self.snapshot.unsaved_reply.take(),
             ..Default::default()
         };
+        let persistence = self.save_retired().and_then(|_| self.save_results());
+        let result = plugin.and(media).and(configure).and(persistence);
+        if let Err(error) = result {
+            self.returned = draft;
+            self.snapshot.returned = self.returned.is_some();
+            self.snapshot.status = "Disconnected. Some changes could not be saved.".into();
+            if self.saving() {
+                self.retry(self.now(), &error);
+            }
+            self.sync();
+            return Err(error);
+        }
+        self.journal.retry_at = 0;
         self.sync();
         Ok(draft)
     }
@@ -927,7 +1030,7 @@ impl Engine {
             ));
         }
         self.playback.check_voice(&mut self.db)?;
-        self.snapshot.status = "Testing the saved voice".into();
+        self.snapshot.status.clear();
         self.sync();
         Ok(())
     }
@@ -999,11 +1102,20 @@ impl Engine {
     // Only the dialogue lane owns actions dependent on the next line.
     fn set_holds(&mut self, all: bool, dialogue: bool) -> Result<()> {
         let now = self.now();
-        if self.playback.paused() != (all || dialogue) {
-            self.playback.pause(&mut self.db, now, all || dialogue)?;
+        let resuming = self.snapshot.paused && !all;
+        let result = if self.playback.paused() != (all || dialogue) || resuming {
+            let hold = self.playback.pause(&mut self.db, now, all || dialogue);
             if let Some(r) = &mut self.live {
                 r.clock.hold(now);
             }
+            hold
+        } else {
+            Ok(())
+        };
+        if resuming {
+            // The device can take a pending command as soon as the global
+            // gate opens, even if the database is still locked.
+            self.withdraw_expired_signal(now);
         }
         // Acquire the narrower gate before releasing the global gate.
         if dialogue {
@@ -1023,7 +1135,7 @@ impl Engine {
         self.snapshot.dialogue_held = dialogue;
         self.snapshot.paused = all;
         self.sync();
-        Ok(())
+        result
     }
     pub fn cache_probe(&self, id: Id) -> Option<crate::voice::CacheProbe> {
         if self.live.as_ref().is_some_and(|l| l.attempt.reply == id) {
@@ -1032,6 +1144,9 @@ impl Engine {
         self.voice.probe(&self.db, &self.providers, id)
     }
     pub fn toggle(&mut self, id: Id, cache_only: bool) -> Result<()> {
+        // Replay reads the stored speech steps, which may still contain
+        // just a checkpoint of the reply the user has in front of them.
+        self.check_reply_saved(id)?;
         let mode = if cache_only {
             if !self.voice.settings.cache || self.voice.settings.voice.is_empty() {
                 return Err(Error::Invalid("Cached playback is no longer available"));
@@ -1075,7 +1190,8 @@ impl Engine {
         self.sync();
         Ok(())
     }
-    fn sync(&mut self) {
+    pub(crate) fn sync(&mut self) {
+        self.sync_storage(self.now());
         self.snapshot.ongoing = false;
         self.snapshot.effect = self.output.controls.effect();
         let waiting = self.output.controls.voice_gap();
@@ -1116,25 +1232,21 @@ impl Engine {
             .collect();
         let was_replaying = self.snapshot.replay.is_some();
         self.snapshot.replay = self.playback.replaying();
-        if self.snapshot.checking_voice
-            && !self.playback.checking_voice()
-            && self.snapshot.status == "Testing the saved voice"
-        {
-            self.snapshot.status = "Voice test ended".into();
-        }
         self.snapshot.checking_voice = self.playback.checking_voice();
         if was_replaying
             || self.snapshot.replay.is_some()
             || self.playback.provisional()
-            || self.live.as_ref().is_none_or(|r| r.worker.is_none())
+            || self
+                .live
+                .as_ref()
+                .is_none_or(|r| r.worker.is_none() && r.terminal.is_none())
         {
             let ahead = self.display_ns.load(Ordering::Relaxed);
             let now = self.now();
             let port = self.output.device.as_mut().map(|d| d.port(VOICE));
-            let base = self.voice.base();
             let source = port
                 .as_ref()
-                .map(|p| p.projected(now + ahead).saturating_sub(base));
+                .map(|p| self.voice.source_frame(p.projected(now + ahead)));
             self.snapshot.projection = port
                 .as_ref()
                 .filter(|_| self.playback.piece().is_some() && !self.playback.paused())
@@ -1143,7 +1255,9 @@ impl Engine {
             self.snapshot.upcoming = self
                 .playback
                 .successor(ahead, source, |frame| {
-                    let delay = port?.deadline(base + frame)?.checked_sub(now)?;
+                    let delay = port?
+                        .deadline(self.voice.device_frame(frame))?
+                        .checked_sub(now)?;
                     (delay <= 30_000_000).then_some(delay)
                 })
                 .map(|(after, cue)| (now + after, cue));
@@ -1156,8 +1270,8 @@ impl Engine {
                 .chain(self.snapshot.upcoming.iter_mut().map(|(_, c)| c))
             {
                 if let Some((from, to)) = &mut cue.source {
-                    *from += base;
-                    *to += base;
+                    *from = self.voice.device_frame(*from);
+                    *to = self.voice.device_frame(*to);
                 }
             }
             self.snapshot.reveal(
@@ -1245,24 +1359,57 @@ impl Engine {
             .is_some_and(|(t, _)| self.stop_turn.load(Ordering::Acquire) == t as u64)
     }
     fn dispatch(&mut self, now: u64) -> Result<()> {
-        if self.cancelled() || self.playback.paused() || self.live.is_none() {
+        if self.cancelled()
+            || self.playback.paused()
+            || self.output.recovering()
+            || self.live.is_none()
+        {
             return Ok(());
         }
-        let Some(action) = self.playback.dispatch(&mut self.db, now)? else {
+        let Some(command) = self.playback.dispatch_command(&mut self.db, now)? else {
             return Ok(());
         };
+        let action = command.action;
+        let Some(outcome) = self.execute(command, now).transpose() else {
+            return Ok(());
+        };
+        let ok = outcome.is_ok();
+        let result = outcome.unwrap_or_else(|e| match e {
+            Error::Invalid(msg) => msg.to_owned(),
+            _ => "The operation failed".into(),
+        });
+        self.record_result(Receipt {
+            action,
+            at: self.now(),
+            ok,
+            message: result,
+            #[cfg(feature = "media")]
+            frame: None,
+        });
+        self.save_results()
+    }
+    /// The dispatch is durable now. Resolve every error as an observation
+    /// rather than returning an unowned in-flight action to the lane.
+    fn execute(&mut self, command: Dispatch, now: u64) -> Result<Option<String>> {
+        let Dispatch {
+            action,
+            name: exposed,
+            args,
+        } = command;
+        if self.cancelled() {
+            // Urgent Stop arrived during the journal write. This token
+            // never reached a tool, even if cancellation must be retried.
+            self.live.as_mut().unwrap().unissued = Some(action);
+            return Ok(None);
+        }
         self.output.controls.timing.action(action, None);
-        let (exposed, args) = self.db.dispatched(action)?;
-        let cancelled = self.cancelled();
         let current = self.live.as_mut().unwrap();
         let entry = current
             .offer
             .tools
             .get(&exposed)
             .filter(|t| t.activation == action.activation && t.spec.accepts(&args));
-        let outcome = if cancelled {
-            Err(Error::Invalid("Turn stopped before execution"))
-        } else if let Some(entry) =
+        let message = if let Some(entry) =
             entry.filter(|_| current.attempt.turn as u64 == action.batch.turn)
         {
             let name = entry.spec.name.as_str();
@@ -1300,7 +1447,7 @@ impl Engine {
                             &self.output,
                             now,
                         ) {
-                            Ok(None) => return Ok(()),
+                            Ok(None) => return Ok(None),
                             Ok(Some(message)) => Ok(message),
                             Err(e) => Err(e),
                         }
@@ -1314,7 +1461,7 @@ impl Engine {
                             &mut self.output,
                             now,
                         ) {
-                            Ok(None) => return Ok(()),
+                            Ok(None) => return Ok(None),
                             Ok(Some(message)) => Ok(message),
                             Err(e) => Err(e),
                         }
@@ -1324,28 +1471,53 @@ impl Engine {
             }
         } else {
             Err(Error::Invalid("Tool permission expired"))
-        };
-        let ok = outcome.is_ok();
-        let result = outcome.unwrap_or_else(|e| match e {
-            Error::Invalid(msg) => msg.to_owned(),
-            _ => "The operation failed".into(),
-        });
-        let settled = self.now();
-        self.output.controls.timing.action(action, Some(ok));
-        self.playback
-            .observe(&mut self.db, settled, action, ok, &result)?;
+        }?;
+        Ok(Some(message))
+    }
+    fn withdraw_expired_signal(&mut self, now: u64) {
+        if let Some(live) = &mut self.live
+            && live.unissued.is_none()
+            && let Some(batch) = live.batch
+            && let Some(action) = self.plugins.withdraw(&self.output.controls, |a| {
+                a.batch == batch && !self.playback.can_claim(*a, now)
+            })
+        {
+            live.unissued = Some(action);
+        }
+    }
+    fn save_withdrawal(&mut self) -> Result<()> {
+        // Stop owns an unissued command until its pending events settle.
+        // A permission change can leave other, independent steps runnable.
+        if !self.cancelled()
+            && let Some(live) = &mut self.live
+            && let Some(action) = live.unissued
+        {
+            self.playback.record_withdrawal(&mut self.db, action)?;
+            live.unissued = None;
+        }
         Ok(())
     }
-    fn plugin_events(&mut self) -> Result<()> {
+    fn collect_plugin_events(&mut self) -> Result<()> {
         let updates = self.plugins.events();
+        if let Some((action, ok, message)) = updates.delivery {
+            self.record_result(Receipt {
+                action,
+                at: self.now(),
+                ok,
+                message,
+                #[cfg(feature = "media")]
+                frame: None,
+            });
+        }
         if let Some(id) = updates.revoked {
             self.playback.revoke(&mut self.db, id)?;
         }
-        if let Some((action, ok, message)) = updates.delivery {
-            self.output.controls.timing.action(action, Some(ok));
-            let now = self.now();
-            self.playback
-                .observe(&mut self.db, now, action, ok, &message)?;
+        Ok(())
+    }
+    fn plugin_events(&mut self) -> Result<()> {
+        self.collect_plugin_events()?;
+        if self.journal.retry_at == 0 {
+            self.save_results()?;
         }
         Ok(())
     }
@@ -1371,11 +1543,12 @@ impl Engine {
         Ok(())
     }
     pub fn disable(&mut self, id: u64) -> Result<()> {
-        self.plugins
-            .disable(&mut self.db, &self.output.controls, id)?;
-        self.plugin_events()?;
+        let result = self
+            .plugins
+            .disable(&mut self.db, &self.output.controls, id);
+        let events = self.plugin_events();
         self.sync();
-        Ok(())
+        result.and(events)
     }
     pub fn silence(&mut self, id: u64) -> Result<()> {
         if self.plugins.current() == Some(id) {
@@ -1418,161 +1591,146 @@ impl Engine {
         self.invoke(owner, &entry.tool, entry.args)
     }
     fn start_replays(&mut self) -> Result<()> {
-        for (id, mode) in self.after.drain(..) {
-            self.playback.toggle_replay(&mut self.db, id, mode)?;
+        while let Some(&(id, mode)) = self.after.first() {
+            match self.playback.toggle_replay(&mut self.db, id, mode) {
+                Ok(_) => (),
+                Err(Error::Invalid(message)) => self.snapshot.status = message.to_owned(),
+                Err(error) => return Err(error),
+            }
+            self.after.remove(0);
         }
         Ok(())
     }
-    fn tick(&mut self) -> Result<()> {
+    fn tick(&mut self) {
         let silence = self.stop_signal.swap(0, Ordering::AcqRel);
-        if silence != 0 {
-            self.silence(silence)?
+        if silence != 0
+            && let Err(error) = self.silence(silence)
+        {
+            self.retry(self.now(), &error);
         }
         // The urgent cancellation path must retire network and playback
         // even when no synchronous UI command follows the atomic stop.
         if self.cancelled()
-            && let Some(draft) = self.stop_active()?
+            && let Some(draft) = self.stop_active()
         {
             self.returned = Some(draft);
             self.snapshot.returned = true;
         }
         let now = self.now();
-        if let Some(r) = &mut self.live
-            && r.worker.is_some()
-        {
-            let before = r.stream.partial().len();
-            let result = Self::receive(r);
-            let replaying = self.playback.replaying().is_some();
-            r.preview_pending |= before != r.stream.partial().len();
-            if result.is_none()
-                && !replaying
-                && std::mem::take(&mut r.preview_pending)
-                && !r.offer.ordered
-                && r.attempt.generation().opening(r.stream.partial()) == Opening::Clear
-            {
-                self.playback.preview_text(&r.attempt, &r.stream)?;
-            }
-            if !replaying
-                && !self.playback.paused()
-                && !self.playback.provisional()
-                && !self.playback.voice_enabled(r.attempt.turn)
-            {
-                r.clock.advance(r.dialogue.text(), now);
-                self.snapshot.reveal(r.clock.shown(r.dialogue.text()));
-                let ahead = self.display_ns.load(Ordering::Relaxed);
-                self.snapshot.cue = r.clock.project(r.dialogue.text(), ahead);
-                self.snapshot.projection = None;
-                self.snapshot.upcoming = r
-                    .clock
-                    .next_onset(ahead)
-                    .filter(|&ns| ns <= 30_000_000)
-                    .and_then(|ns| Some((now + ns, r.clock.project(r.dialogue.text(), ns)?)));
-            }
-            if let Some(mut response) = result {
-                r.worker.take();
-                self.db
-                    .activity(r.attempt.request, crate::scratch::stamp())?;
-                let ordered = r.offer.ordered;
-                if ordered {
-                    response.require_ordered();
-                }
-                let terminal = response.terminal();
-                let mode = if ordered {
-                    Mode::Ordered
-                } else {
-                    Mode::Deferred {
-                        speech: self.playback.voice_enabled(r.attempt.turn),
-                    }
-                };
-                let accepted = matches!(
-                    (ordered, terminal),
-                    (_, Terminal::Calls) | (false, Terminal::Complete)
-                );
-                self.output
-                    .controls
-                    .timing
-                    .record(Timing::Terminal { accepted });
-                if !accepted {
-                    self.snapshot.status = match r.rejected {
-                        Some(status) => format!("Provider rejected the request (HTTP {status})"),
-                        None => format!("Reply ended  {terminal:?}"),
-                    };
-                    let progress = if self.playback.provisional() {
-                        self.voice.interrupt(&self.output, &mut self.playback);
-                        self.playback.progress().cloned().unwrap_or_default()
-                    } else if !replaying {
-                        Progress {
-                            displayed: self.snapshot.caption.to_string(),
-                            ..Default::default()
-                        }
-                    } else {
-                        Progress::default()
-                    };
-                    self.playback.discard_preview();
-                    self.db.finish_failure(&r.attempt, response, progress)?;
-                } else {
-                    r.attempt.remember(&mut response);
-                    r.batch = match self.playback.accept_live(
-                        &mut self.db,
-                        &r.attempt,
-                        response,
-                        mode,
-                        now,
-                    ) {
-                        Err(Error::PermissionExpired) => {
-                            self.playback.discard_preview();
-                            self.snapshot.status = Error::PermissionExpired.to_string();
-                            None
-                        }
-                        other => other?,
-                    };
-                    if let Some(batch) = r.batch {
-                        self.playback
-                            .adopt(batch, std::mem::take(&mut r.clock), r.dialogue.text());
-                    } else if self.snapshot.status.is_empty() {
-                        self.snapshot.status = "Invalid response".into();
-                    }
-                }
-            } else {
-                let shown = if replaying {
-                    ""
-                } else {
-                    &self.snapshot.caption
-                };
-                if (r.checkpoint_dirty || r.checkpoint_shown != shown.len())
-                    && r.checkpoint.elapsed() >= Duration::from_millis(500)
-                {
-                    if self.playback.provisional()
-                        && let Some(progress) = self.playback.progress()
-                    {
-                        self.db
-                            .checkpoint_progress(&r.attempt, &r.stream, progress)?;
-                    } else {
-                        self.db.checkpoint_visible(&r.attempt, &r.stream, shown)?;
-                    }
-                    r.checkpoint = Instant::now();
-                    r.checkpoint_dirty = false;
-                    r.checkpoint_shown = shown.len();
-                }
+        if let Err(error) = self.receive_turn(now) {
+            self.disposition(error);
+        }
+        if self.ready_to_write(now) {
+            let result = self
+                .save_retired()
+                .and_then(|_| self.save_results())
+                .and_then(|_| self.admit_terminal(now))
+                .and_then(|_| self.playback.tick(&mut self.db, now));
+            if let Err(error) = result {
+                self.disposition(error);
             }
         }
-        self.playback.tick(&mut self.db, now)?;
+        if let Err(error) = self.tick_audio(now) {
+            self.disposition(error);
+        }
+        if self.playback.take_warning().is_some() {
+            self.warn_checkpoint();
+        }
+        #[cfg(feature = "media")]
+        self.tick_player(now);
+        #[cfg(feature = "media")]
+        for r in self
+            .player
+            .receipts(&self.output.controls, now, self.snapshot.paused)
+        {
+            self.record_result(Receipt {
+                action: r.action,
+                ok: r.ok,
+                message: r.message.to_owned(),
+                at: self.now(),
+                frame: r.snapshot,
+            });
+        }
+        self.withdraw_expired_signal(now);
+        if self
+            .plugins
+            .tick(&mut self.db, &mut self.output, now, self.snapshot.paused)
+            .is_err()
+        {
+            self.snapshot.notice = Some("Plugin disabled. Check its startup setting in Plugins.");
+        }
+        if let Err(error) = self.plugin_events() {
+            self.disposition(error);
+        }
+        if self.journal.retry_at == 0
+            && let Err(error) = self.finish_tick()
+        {
+            self.disposition(error);
+        }
+        self.sync();
+    }
+    #[cfg(feature = "media")]
+    fn tick_player(&mut self, now: u64) {
+        const SAVING: &str = "Player position could not be saved. Retrying.";
+        if let Err(error) =
+            self.player
+                .tick(&mut self.db, &mut self.output, now, self.snapshot.paused)
+        {
+            self.playlist_failed(now, &error);
+            self.snapshot.notice = Some(SAVING);
+        } else if !self.player.save_pending() && self.snapshot.notice == Some(SAVING) {
+            self.snapshot.notice = Some("Playlist saved.");
+        }
+    }
+    fn tick_audio(&mut self, now: u64) -> Result<()> {
+        const RECONNECTING: &str = "Audio interrupted. Reconnecting…";
         let needs_output = self.output.controls.ringing()
             || self.playback.piece().is_some()
             || self.plugins.needs_output(&self.output.controls);
         #[cfg(feature = "media")]
         let needs_output = needs_output || self.player.needs_device();
-        if let Err(e) = self.output.poll(now, needs_output) {
-            self.output.controls.timing.record(Timing::OutputLost);
-            self.plugins.silence(&self.output.controls);
-            #[cfg(feature = "media")]
-            self.player.lost(&self.output.controls);
-            self.voice.interrupt(&self.output, &mut self.playback);
-            if let Some(piece) = self.playback.piece() {
-                self.playback
-                    .failed(&mut self.db, piece, h_call::lane::Failure::RouteLost)?;
+        use crate::output::Route as AudioRoute;
+        match self.output.route(now, needs_output) {
+            Ok(AudioRoute::Normal)
+                if !needs_output && self.snapshot.notice == Some(RECONNECTING) =>
+            {
+                self.snapshot.notice = Some("Playback stopped.");
             }
-            self.snapshot.status = e.to_string();
+            Ok(AudioRoute::Normal | AudioRoute::Waiting) => (),
+            Ok(AudioRoute::Lost) => {
+                self.output.controls.timing.record(Timing::OutputLost);
+                self.plugins.silence(&self.output.controls);
+                #[cfg(feature = "media")]
+                self.player.reprime(&self.output.controls, now);
+                self.voice.route_lost(&self.output, &mut self.playback);
+                self.snapshot.notice = Some(RECONNECTING);
+            }
+            Ok(AudioRoute::Restored) => {
+                self.output.controls.timing.record(Timing::OutputRestored);
+                self.snapshot.notice = Some(if self.playback.piece().is_some() {
+                    "Audio restored. Repeating the interrupted sentence."
+                } else {
+                    "Audio restored."
+                });
+            }
+            Err(e) => {
+                self.output
+                    .controls
+                    .timing
+                    .record(Timing::OutputUnavailable);
+                self.plugins.silence(&self.output.controls);
+                #[cfg(feature = "media")]
+                self.player.lost(&self.output.controls);
+                self.voice.interrupt(&self.output, &mut self.playback);
+                if let Some(piece) = self.playback.piece() {
+                    self.playback
+                        .failed(&mut self.db, piece, h_call::lane::Failure::RouteLost)?;
+                }
+                if self.snapshot.notice == Some(RECONNECTING) {
+                    self.snapshot.notice = None;
+                }
+                self.snapshot.status = format!("Could not restore audio. {e}");
+            }
         }
         if let Some(problem) = self.voice.tick(
             now,
@@ -1587,84 +1745,20 @@ impl Engine {
             self.output.controls.timing.record(Timing::SpeechFailed);
             self.snapshot.status = problem;
         }
-        #[cfg(feature = "media")]
-        self.player
-            .tick(&mut self.db, &mut self.output, now, self.snapshot.paused)?;
-        #[cfg(feature = "media")]
-        for result in self
-            .player
-            .receipts(&self.output.controls, now, self.snapshot.paused)
-        {
-            let settled = self.now();
-            self.output
-                .controls
-                .timing
-                .action(result.action, Some(result.ok));
-            let active = self.playback.observe(
-                &mut self.db,
-                settled,
-                result.action,
-                result.ok,
-                result.message,
-            )?;
-            if active
-                && let Some(frame) = result.snapshot
-                && let Some(l) = &mut self.live
-                && l.batch == Some(result.action.batch)
-            {
-                l.frame = Some(frame)
-            }
-        }
-        self.plugins
-            .tick(&mut self.db, &mut self.output, now, self.snapshot.paused)?;
-        self.plugin_events()?;
+        Ok(())
+    }
+    fn finish_tick(&mut self) -> Result<()> {
+        self.save_withdrawal()?;
         self.dispatch(self.now())?;
         if !self.cancelled()
             && !self.playback.paused()
             && self.live.as_ref().is_some_and(|r| {
-                r.worker.is_none() && r.batch.is_none_or(|b| !self.playback.active(b))
+                r.worker.is_none()
+                    && r.terminal.is_none()
+                    && r.batch.is_none_or(|b| !self.playback.active(b))
             })
         {
-            let old = self.live.take().unwrap();
-            self.snapshot.active = None;
-            #[cfg(feature = "media")]
-            let frame = old.frame.and_then(|f| {
-                let active = self.ensure_bound(old.call).ok()?;
-                if &active.route != old.attempt.route() {
-                    return None;
-                }
-                self.player.consume(f, &active.route)
-            });
-            #[cfg(not(feature = "media"))]
-            let frame = None;
-            if old.batch.is_some()
-                && let Some(next) = self.db.continue_with(&old.attempt, frame)?
-            {
-                self.again(old.call, next, old.offer, old.access)?;
-            } else if let Some(token) = self.snapshot.ticket.take() {
-                // These replays waited for the entire original turn,
-                // including recovery. The queued draft now becomes a new
-                // turn, which can generate behind that earlier playback.
-                self.start_replays()?;
-                let next = self
-                    .queue
-                    .take(old.attempt.turn, token)
-                    .ok_or(Error::Invalid("missing queued input"))?;
-                self.db.select(old.call, old.attempt.reply)?;
-                let result = if self.snapshot.quest.is_some() {
-                    Err(Error::Invalid("Queued input returned to parent draft"))
-                } else {
-                    self.accept(old.call, AcceptedInput::Queued(old.attempt.turn, &next))
-                };
-                if let Err(e) = result {
-                    self.returned = Some(next);
-                    self.snapshot.returned = true;
-                    self.db.return_queue(old.attempt.turn)?;
-                    self.snapshot.status = e.to_string();
-                }
-            } else {
-                self.next_guidance(old.call, old.batch.is_some(), &old.attempt);
-            }
+            self.advance_turn()?;
         }
         if self.live.is_none() {
             self.start_replays()?;
@@ -1683,7 +1777,6 @@ impl Engine {
             self.snapshot.completed = Arc::default();
         }
         self.snapshot.clip = next;
-        self.sync();
         Ok(())
     }
 }
@@ -1719,7 +1812,11 @@ impl Host {
             .spawn(move || {
                 loop {
                     let moving = engine.snapshot.busy() || engine.snapshot.ongoing;
-                    let result = if moving || engine.output.running() || engine.plugins.polling() {
+                    let result = if moving
+                        || engine.output.running()
+                        || engine.plugins.polling()
+                        || engine.snapshot.saving
+                    {
                         rx.recv_timeout(Duration::from_millis(if moving { 5 } else { 250 }))
                     } else {
                         rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
@@ -1733,13 +1830,7 @@ impl Host {
                             break;
                         }
                     }
-                    if let Err(e) = engine.tick() {
-                        if let Ok(Some(draft)) = engine.leave() {
-                            engine.returned = Some(draft);
-                            engine.snapshot.returned = true;
-                        }
-                        engine.snapshot.status = e.to_string();
-                    }
+                    engine.tick();
                     publish.lock().unwrap().clone_from(&engine.snapshot);
                 }
             })?;
@@ -1857,6 +1948,11 @@ impl Host {
     }
     pub fn snapshot(&self) -> Snapshot {
         self.latest.lock().unwrap().for_ui()
+    }
+    pub fn refresh_storage(&self, view: &mut Snapshot) {
+        let latest = self.latest.lock().unwrap();
+        view.saving = latest.saving;
+        view.save_error.clone_from(&latest.save_error);
     }
     #[cfg(test)]
     pub fn selected(&self, call: Id) -> Result<Option<Id>> {

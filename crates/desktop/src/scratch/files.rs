@@ -277,7 +277,7 @@ impl Scratch {
         {
             // A paired user search lands on its reply. A trailing input
             // or a skipped speaker has its own branch point.
-            self.select_pair()
+            self.select_pair(self.active.index)
         } else {
             self.load()
         }
@@ -309,7 +309,10 @@ impl Scratch {
         Ok(())
     }
     pub(super) fn request_reply_delete(&mut self, id: Id) -> Result<()> {
-        let m = self.db.message(id)?;
+        let m = self.db.run(move |h| {
+            h.check_reply_saved(id)?;
+            h.db.message(id)
+        })?;
         if m.conversation != self.active.call || m.role != Role::Assistant {
             return Err(Error::Invalid("Choose a reply in this call"));
         }
@@ -367,6 +370,7 @@ impl Scratch {
         } else {
             let call = self.active.call;
             let (child, selected, deck) = self.db.run(move |h| {
+                h.check_reply_saved(id)?;
                 let child = h.db.quest_at(id)?;
                 h.db.delete(id, true)?;
                 Ok((child, h.db.selected(call)?, h.db.deck(call)?))
@@ -464,6 +468,7 @@ impl Scratch {
                     return Err(Error::Invalid("At most eight files and 32 MiB per draft"));
                 }
                 files.push((mime, data));
+                self.active.preview = Default::default();
                 self.files.open = false;
                 self.active.status = "Attached for the next message".into();
             }
@@ -639,6 +644,7 @@ impl Scratch {
                     let call = self.active.call;
                     self.db.run(move |h| h.db.remove_composer_file(call, i))?;
                     self.active.files.remove(i);
+                    self.active.preview = Default::default();
                 }
             }
         }

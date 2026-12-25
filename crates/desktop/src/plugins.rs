@@ -24,10 +24,33 @@ use std::{
 use tokio::runtime::Runtime;
 use worker::{Event, Job, Worker};
 
+const CATALOG_UNAVAILABLE: &str = "Cannot read the saved plugin list. All plugins are off.";
+const DISABLE_UNSAVED: &str =
+    "Plugin stopped for this session. It may start again when this profile opens.";
+
 #[derive(Serialize, Deserialize, Default, Clone)]
+#[serde(deny_unknown_fields)]
 struct Catalog {
     installed: BTreeMap<String, Package>,
     enabled: Option<String>,
+}
+impl Catalog {
+    fn load(db: &Store) -> Result<Self> {
+        let catalog = db.preference::<Self>("plugins")?.unwrap_or_default();
+        if catalog.installed.len() > 32
+            || !catalog
+                .installed
+                .iter()
+                .all(|(id, v)| v.valid() && id == &v.manifest.id)
+            || catalog
+                .enabled
+                .as_ref()
+                .is_some_and(|id| !catalog.installed.contains_key(id))
+        {
+            return Err(Error::Invalid(CATALOG_UNAVAILABLE));
+        }
+        Ok(catalog)
+    }
 }
 #[derive(Clone, Default)]
 pub struct View {
@@ -41,6 +64,8 @@ pub struct View {
     pub gain: u32,
     pub peak: u32,
     pub problem: Option<&'static str>,
+    pub catalog_unavailable: bool,
+    pub disable_unsaved: bool,
 }
 #[derive(Default)]
 pub struct Events {
@@ -49,7 +74,9 @@ pub struct Events {
 }
 pub struct Rack {
     pub root: PathBuf,
-    catalog: Catalog,
+    // None means unreadable. Only an explicit reset can replace that list.
+    catalog: Option<Catalog>,
+    disable_unsaved: bool,
     current: Option<Active>,
     exiting: Vec<mpsc::Receiver<()>>,
     gain: u32,
@@ -202,78 +229,101 @@ impl Active {
 }
 impl Rack {
     pub fn open(db: &mut Store, root: PathBuf, rt: &Runtime, gates: &Gates) -> Self {
-        let catalog = db
-            .preference::<Catalog>("plugins")
-            .ok()
-            .flatten()
-            .filter(|c| {
-                c.installed.len() <= 32
-                    && c.installed
-                        .iter()
-                        .all(|(id, v)| v.valid() && id == &v.manifest.id)
-            })
-            .unwrap_or_default();
         let mut rack = Self {
             root,
-            catalog,
+            catalog: Catalog::load(db).ok(),
+            disable_unsaved: false,
             current: None,
             problem: None,
             gain: 1000,
             latest: Events::default(),
             exiting: vec![],
         };
-        if let Some(id) = rack.catalog.enabled.clone()
+        if let Some(id) = rack.catalog.as_ref().and_then(|c| c.enabled.clone())
             && rack.enable(db, rt, gates, &id).is_err()
         {
+            // A failed startup must also withdraw its saved permission.
+            let _ = rack.clear_enabled(db);
             rack.problem = Some("Saved plugin unavailable. Review the installation.");
         }
         rack
     }
+    fn catalog(&self) -> Result<&Catalog> {
+        self.catalog
+            .as_ref()
+            .ok_or(Error::Invalid(CATALOG_UNAVAILABLE))
+    }
+    fn save(&mut self, db: &mut Store, catalog: Catalog, forget: Option<&str>) -> Result<()> {
+        match forget {
+            Some(key) => db.prefer_and_forget("plugins", &catalog, key)?,
+            None => db.prefer("plugins", &catalog)?,
+        }
+        self.catalog = Some(catalog);
+        self.disable_unsaved = false;
+        self.problem = None;
+        Ok(())
+    }
+    pub fn reset_catalog(&mut self, db: &mut Store) -> Result<()> {
+        if self.catalog.is_some() {
+            return Err(Error::Invalid("Plugin list is available"));
+        }
+        // A transient read error is never permission to discard a valid list.
+        match Catalog::load(db) {
+            Err(Error::Invalid(_)) => self.save(db, Catalog::default(), None),
+            Err(e) => Err(e),
+            Ok(_) => Err(Error::Invalid(
+                "Plugin list recovered. Reopen this profile.",
+            )),
+        }
+    }
     pub fn installed(&self) -> Vec<Package> {
-        self.catalog.installed.values().cloned().collect()
+        self.catalog
+            .iter()
+            .flat_map(|c| c.installed.values().cloned())
+            .collect()
     }
     pub fn current(&self) -> Option<u64> {
         self.current.as_ref().map(|v| v.activation)
     }
-    pub fn register(&mut self, db: &mut Store, package: Package) -> Result<Option<Package>> {
+    pub fn check_install(&self, package: &Package) -> Result<()> {
+        let catalog = self.catalog()?;
         if !package.valid() || !package.manifest.compatible() {
             return Err(Error::Invalid("Invalid package"));
         }
-        let id = package.manifest.id.clone();
-        if self.current.as_ref().is_some_and(|v| v.manifest.id == id) {
+        let id = &package.manifest.id;
+        if self.current.as_ref().is_some_and(|v| &v.manifest.id == id) {
             return Err(Error::Invalid("Disable this plugin before replacing it"));
         }
-        let mut catalog = self.catalog.clone();
-        let previous = catalog.installed.insert(id.clone(), package.clone());
-        if catalog.installed.len() > 32 {
+        if catalog.installed.len() == 32 && !catalog.installed.contains_key(id) {
             return Err(Error::Invalid("32 plugins already installed"));
         }
-        if catalog.enabled.as_deref() == Some(&id) {
-            catalog.enabled = None
+        Ok(())
+    }
+    pub fn register(&mut self, db: &mut Store, package: Package) -> Result<Option<Package>> {
+        self.check_install(&package)?;
+        let mut catalog = self.catalog()?.clone();
+        let id = &package.manifest.id;
+        let previous = catalog.installed.insert(id.clone(), package.clone());
+        if catalog.enabled.as_ref() == Some(id) {
+            catalog.enabled = None;
         }
-        db.prefer("plugins", &catalog)?;
-        self.catalog = catalog;
-        self.problem = None;
+        self.save(db, catalog, None)?;
         Ok(previous.filter(|p| p != &package))
     }
     pub fn uninstall(&mut self, db: &mut Store, id: &str, forget: bool) -> Result<Package> {
         if self.current.as_ref().is_some_and(|v| v.manifest.id == id) {
             return Err(Error::Invalid("Disable this plugin before removing it"));
         }
-        let mut catalog = self.catalog.clone();
+        let mut catalog = self.catalog()?.clone();
         let package = catalog
             .installed
             .remove(id)
             .ok_or(Error::Invalid("Plugin is no longer installed"))?;
         if catalog.enabled.as_deref() == Some(id) {
-            catalog.enabled = None
+            catalog.enabled = None;
         }
-        if forget {
-            db.prefer(&format!("plugin_gain.{id}"), &1000u32)?;
-        }
-        db.prefer("plugins", &catalog)?;
-        self.catalog = catalog;
-        self.problem = None;
+        let key = forget.then(|| format!("plugin_gain.{id}"));
+        self.save(db, catalog, key.as_deref())?;
         Ok(package)
     }
     pub fn set_gain(
@@ -301,25 +351,27 @@ impl Rack {
         if self.exiting.len() >= 4 {
             return Err(Error::Invalid("Wait for previous processes to exit"));
         }
-        let package = self
-            .catalog
+        let mut catalog = self.catalog()?.clone();
+        let package = catalog
             .installed
             .get(id)
+            .cloned()
             .ok_or(Error::Invalid("Install the plugin first"))?;
         if !package.manifest.compatible() {
             return Err(Error::Invalid("Plugin requires another SDK version"));
         }
-        self.gain = db
+        let gain = db
             .preference::<u32>(&format!("plugin_gain.{id}"))?
             .unwrap_or(1000)
             .min(1000);
-        gates.pair_gain(self.gain);
         let activation = db.next_activation()?;
-        self.catalog.enabled = Some(id.into());
-        db.prefer("plugins", &self.catalog)?;
+        catalog.enabled = Some(id.into());
+        self.save(db, catalog, None)?;
+        self.gain = gain;
+        gates.pair_gain(gain);
         let worker = Worker::start(rt, self.root.clone(), package.clone(), activation);
         self.current = Some(Active {
-            manifest: Arc::new(package.manifest.clone()),
+            manifest: Arc::new(package.manifest),
             activation,
             worker,
             ready: false,
@@ -329,7 +381,6 @@ impl Rack {
             anchor: 0,
             rate: 0,
         });
-        self.problem = None;
         Ok(())
     }
     fn retire(&mut self, gates: &Gates) {
@@ -346,8 +397,26 @@ impl Rack {
             return Err(Error::Invalid("Plugin already changed"));
         }
         self.retire(gates);
-        self.catalog.enabled = None;
-        db.prefer("plugins", &self.catalog)
+        self.clear_enabled(db)
+    }
+    fn clear_enabled(&mut self, db: &mut Store) -> Result<()> {
+        // Revoke first. Even if the write fails, the next catalog change
+        // must carry the revocation instead of granting startup again.
+        let catalog = self
+            .catalog
+            .as_mut()
+            .ok_or(Error::Invalid(CATALOG_UNAVAILABLE))?;
+        catalog.enabled = None;
+        self.disable_unsaved = true;
+        db.prefer("plugins", catalog)?;
+        self.disable_unsaved = false;
+        Ok(())
+    }
+    pub fn retry_disable(&mut self, db: &mut Store) -> Result<()> {
+        if !self.disable_unsaved || self.current.is_some() {
+            return Err(Error::Invalid("Plugin already changed"));
+        }
+        self.clear_enabled(db)
     }
     pub fn shutdown(&mut self, gates: &Gates) {
         self.retire(gates);
@@ -391,10 +460,11 @@ impl Rack {
         matches: impl FnOnce(&Action) -> bool,
     ) -> Option<Action> {
         let a = self.current.as_mut()?;
-        a.receipt(gates, &mut self.latest);
-        let p = a.requested.as_ref()?;
-        let action = p.action.filter(matches)?;
-        if let Step::Submitted { serial, .. } = p.state
+        let action = a.requested.as_ref()?.action.filter(matches)?;
+        if a.receipt(gates, &mut self.latest) {
+            return None;
+        }
+        if let Step::Submitted { serial, .. } = a.requested.as_ref()?.state
             && !gates.withdraw_pair(serial)
         {
             // The callback won. Its late receipt still belongs to this turn.
@@ -417,7 +487,15 @@ impl Rack {
     }
     pub fn view(&self, gates: &Gates, paused: bool) -> View {
         let mut view = View {
-            problem: self.problem,
+            problem: if self.catalog.is_none() {
+                Some(CATALOG_UNAVAILABLE)
+            } else if self.disable_unsaved {
+                Some(DISABLE_UNSAVED)
+            } else {
+                self.problem
+            },
+            catalog_unavailable: self.catalog.is_none(),
+            disable_unsaved: self.disable_unsaved,
             ..Default::default()
         };
         if let Some(a) = &self.current {

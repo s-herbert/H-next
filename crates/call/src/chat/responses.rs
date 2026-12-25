@@ -59,6 +59,13 @@ fn reconcile<'a>(f: &Fragment, item: &'a Value, sealed: bool) -> Option<&'a str>
     Some(full)
 }
 
+fn has_refusal(item: &Value) -> bool {
+    item["type"] == "message"
+        && item["content"]
+            .as_array()
+            .is_some_and(|parts| parts.iter().any(|p| p["type"] == "refusal"))
+}
+
 impl Stream {
     pub fn responses() -> Self {
         Self {
@@ -128,7 +135,12 @@ impl Stream {
         }
         let kind = v["type"].as_str()?;
         match kind {
-            "response.created" | "response.in_progress" => self.identity(&v["response"])?,
+            "response.created" | "response.in_progress" => {
+                self.identity(&v["response"])?;
+                self.refusal |= v["response"]["output"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(has_refusal));
+            }
             "response.output_item.added" => {
                 let i = v["output_index"].as_u64()?;
                 let item = &v["item"];
@@ -159,7 +171,7 @@ impl Stream {
                         );
                     }
                     "reasoning" => (),
-                    "message" if item["role"] == "assistant" => (),
+                    "message" if item["role"] == "assistant" => self.refusal |= has_refusal(item),
                     _ => return None,
                 }
                 state.items.insert(
@@ -225,12 +237,16 @@ impl Stream {
                     m.sealed = true;
                 }
                 if m.kind == "message" {
+                    self.refusal |= has_refusal(item);
                     m.check_text(item)?
                 }
                 m.done = true;
                 m.completed = item["status"].is_null() || item["status"] == "completed";
             }
-            "response.refusal.delta" => self.refusal = true,
+            "response.refusal.delta" | "response.refusal.done" => self.refusal = true,
+            "response.content_part.added" | "response.content_part.done" => {
+                self.refusal |= v["part"]["type"] == "refusal";
+            }
             "response.completed" | "response.incomplete" | "response.failed" => {
                 return self.output(kind, &v["response"]);
             }
@@ -245,6 +261,12 @@ impl Stream {
             && v["status"] == "completed"
             && v["error"].is_null()
             && v["incomplete_details"].is_null();
+        // A final snapshot may omit a refusal already observed on the wire.
+        // Keep its usage, but never adopt replacement dialogue or calls.
+        if complete && self.refusal {
+            self.done = true;
+            return Some(());
+        }
         if !complete {
             // Preserve a full final snapshot on nonstream failure too. A failed
             // envelope can *never* authorize an effect, even with valid calls.

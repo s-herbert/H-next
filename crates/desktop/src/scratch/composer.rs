@@ -66,8 +66,11 @@ impl Scratch {
     }
     pub(super) fn flush_composer(&mut self) -> Result<()> {
         if self.active.hints.save.is_some_and(|t| t <= Instant::now()) {
+            if let Err(error) = self.persist_composer() {
+                self.active.hints.save = Some(Instant::now() + Duration::from_secs(1));
+                return Err(error);
+            }
             self.active.hints.save = None;
-            self.persist_composer()?;
         }
         Ok(())
     }

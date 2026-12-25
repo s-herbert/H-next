@@ -101,7 +101,7 @@ impl Scratch {
         use std::time::Duration;
         if self.polling() {
             Some(Duration::from_millis(8))
-        } else if self.needs_save() {
+        } else if self.needs_save() || self.state.saving {
             Some(Duration::from_millis(100))
         } else if self.state.plugin.activation != 0 {
             // An idle helper can exit while it has no sound to render.
@@ -138,7 +138,7 @@ impl Scratch {
     pub(super) fn persist_composer(&self) -> Result<()> {
         let call = self.active.call;
         let draft = self.active.composer.text();
-        self.db.run(move |h| h.db.save_composer(call, &draft))
+        self.db.run(move |h| h.save_composer(call, &draft))
     }
     pub(super) fn take_view(&mut self, id: Id) -> Result<CallView> {
         let Some(parked) = self.parked.get(&id).filter(|p| p.edits.is_some()) else {
@@ -186,7 +186,11 @@ impl Drop for Scratch {
         if self.profile.is_none() {
             return;
         }
-        if let Ok(Some(draft)) = self.db.run(|h| h.leave()) {
+        let draft = self.db.run(|h| {
+            let draft = h.leave().unwrap_or_else(|_| h.returned());
+            Ok(draft)
+        });
+        if let Ok(Some(draft)) = draft {
             self.restore(draft)
         }
         let _ = self.persist_composer();

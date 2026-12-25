@@ -60,6 +60,16 @@ fn verified_snapshot_omits_cache_survives_loss_and_does_not_replace() -> Result<
     db.save_call_state(call, &state)?;
     db.prefer("active_call", &call)?;
     db.prefer("speech", &true)?;
+    db.prefer(
+        "voice",
+        &json!({
+            "enabled": true, "dictation": true, "autoplay": true,
+            "aliases":"SQL=sequel","voice":"chosen","cache":false,
+            "endpoint":"must not be trusted", "future_authorization":true,
+        }),
+    )?;
+    db.prefer("muted", &true)?;
+    db.prefer("caption_hidden", &true)?;
     db.prefer("blocked_tools", &["core/voice_fx"])?;
     db.prefer("summary/1/return", &"Make a short checkpoint.")?;
     db.prefer("connections", &"must not be reauthorized")?;
@@ -117,6 +127,15 @@ fn verified_snapshot_omits_cache_survives_loss_and_does_not_replace() -> Result<
     assert_eq!(h_call::rewrite::Rules::load(&db)?, rules);
     assert_eq!(db.preference::<Id>("active_call")?, Some(call));
     assert_eq!(db.preference::<bool>("speech")?, None);
+    assert_eq!(
+        db.preference::<serde_json::Value>("voice")?,
+        Some(json!({
+            "enabled":false,"dictation":false,"autoplay":false,
+            "aliases":"SQL=sequel","voice":"chosen","cache":false,
+        }))
+    );
+    assert_eq!(db.preference::<bool>("muted")?, Some(true));
+    assert_eq!(db.preference::<bool>("caption_hidden")?, Some(true));
     assert_eq!(
         db.preference::<Vec<String>>("blocked_tools")?.unwrap(),
         ["core/voice_fx"]
@@ -196,5 +215,40 @@ fn migrate_v9_cache_and_account_unicode_refresh_eviction_and_clear() -> Result<(
     assert_eq!(db.speech_usage()?, (2, (entry * 2) as u64));
     db.clear_speech_cache()?;
     assert_eq!(db.speech_usage()?, (0, 0));
+    Ok(())
+}
+
+#[test]
+fn reopening_after_a_return_uses_quest_state_even_if_the_window_hadnt_switched() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("side.sqlite");
+    let mut db = Store::create(&path)?;
+    let main = db.new_call("main")?;
+    let anchor = |db: &mut Store, text| {
+        db.append(
+            main,
+            Line {
+                role: Role::Assistant,
+                speaker: Some("speaker"),
+                name: "Speaker",
+                text,
+                stamp: 1,
+            },
+        )
+    };
+    let a = anchor(&mut db, "go")?;
+    let child = db.launch(a, "child")?;
+    db.prefer("active_call", &child)?;
+    assert_eq!(db.resume_call()?, Some(child));
+    db.transition(child, QuestState::Paused, Some("held"))?;
+    drop(db);
+    let mut db = Store::reopen(&path)?;
+    assert_eq!(db.resume_call()?, Some(main));
+    db.transition(child, QuestState::Active, None)?;
+    db.transition(child, QuestState::Ended, Some("finished"))?;
+    assert_eq!(db.resume_call()?, Some(main));
+    let b = anchor(&mut db, "another")?;
+    let second = db.launch(b, "second")?;
+    assert_eq!(db.resume_call()?, Some(second));
     Ok(())
 }

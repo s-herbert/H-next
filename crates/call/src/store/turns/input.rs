@@ -21,6 +21,15 @@ pub struct Progress {
     pub flushed_from: Option<usize>,
 }
 
+impl From<&str> for Progress {
+    fn from(displayed: &str) -> Self {
+        Self {
+            displayed: displayed.into(),
+            ..Self::default()
+        }
+    }
+}
+
 impl Progress {
     /// Normal captions may omit formatting and fenced snippets. A Stop
     /// reveals the original text, so translate audible ranges before
@@ -262,14 +271,16 @@ impl Store {
         current: Option<Option<Id>>,
         mut p: Progress,
         steer: Option<&DraftInput>,
-    ) -> Result<Option<Id>> {
+    ) -> Result<Option<Attempt>> {
         if let Some(input) = steer {
             if input.empty() {
                 return Err(Error::Invalid("empty steer"));
             }
             a.check_steer(input, true)?;
         }
-        let tx = self.0.transaction()?;
+        // Build the follow-up with the same connection before commit. A
+        // failed read must not consume the queue or orphan a running request.
+        let tx = self.0.unchecked_transaction()?;
         let (running,body):(bool,String)=tx.query_row("SELECT q.state='running',q.body FROM request q JOIN turn t ON t.id=q.turn
             WHERE q.id=? AND t.id=? AND t.reply=? AND NOT t.stopped AND q.id=(SELECT max(id) FROM request WHERE turn=t.id)",
             params![a.request,a.turn,a.reply], |r|Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or(Error::Invalid("stale interruption"))?;
@@ -339,7 +350,7 @@ impl Store {
                     [next, tx.last_insert_rowid()],
                 )?;
             }
-            Some(next)
+            Some(self.continued(a, next)?)
         } else {
             composer::recover(&tx, Some(a.turn))?;
             changed(tx.execute("UPDATE turn SET stopped=1 WHERE id=?", [a.turn])?)?;
@@ -348,7 +359,7 @@ impl Store {
         tx.commit()?;
         Ok(next)
     }
-    pub(super) fn continued(&self, a: &Attempt, request: Id) -> Result<Attempt> {
+    fn continued(&self, a: &Attempt, request: Id) -> Result<Attempt> {
         let prior = self.message(a.reply)?.text;
         let rounds = self.exchanges(a.reply, &prior)?;
         if rounds.last().is_none_or(|r| r.steer.is_none()) {

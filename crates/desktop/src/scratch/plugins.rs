@@ -15,6 +15,9 @@ pub enum Control {
     Close,
     Choose,
     Cancel,
+    ReviewReset,
+    ResetCatalog,
+    RetryDisable,
     Install,
     Enable(String),
     Disable(u64),
@@ -42,6 +45,7 @@ pub(super) struct Panel {
     fields: BTreeMap<(String, String), String>,
     review: Option<Review>,
     removing: Option<String>,
+    resetting: bool,
     repeats: Vec<Repeat>,
     target: Option<Id>,
     work: Option<mpsc::Receiver<Result<Ready>>>,
@@ -81,6 +85,7 @@ impl Panel {
         })
     }
 }
+
 impl Scratch {
     pub(super) fn list_plugins(&mut self) -> Result<()> {
         let target = self.active.deck.get(self.active.index).map(|p| p.assistant);
@@ -111,12 +116,21 @@ impl Scratch {
             match result {
                 Ok(Ready::Read(review)) => self.plugins.review = Some(*review),
                 Ok(Ready::Installed(package)) => {
-                    let (previous, root) = self.db.run(move |h| {
-                        Ok((
-                            h.plugins.register(&mut h.db, *package)?,
-                            h.plugins.root.clone(),
-                        ))
-                    })?;
+                    let result = self.db.run(move |h| {
+                        let previous = h.plugins.register(&mut h.db, *package)?;
+                        h.sync();
+                        Ok((previous, h.plugins.root.clone()))
+                    });
+                    let (previous, root) = match result {
+                        Ok(saved) => saved,
+                        Err(e) => {
+                            // The immutable directory may have already existed.
+                            // A failed registration never authorizes its removal.
+                            self.active.status =
+                                format!("Package files remain on disk. Installation failed. {e}");
+                            return Ok(());
+                        }
+                    };
                     if let Some(previous) = previous {
                         self.plugins.delete(previous, root)?;
                     }
@@ -131,11 +145,25 @@ impl Scratch {
         Ok(())
     }
     pub(super) fn plugin_control(&mut self, c: Control) -> Result<()> {
+        // A failed persistence operation can still revoke the live activation.
+        let result = self.change_plugin(c);
+        let prior = self.state.plugin.activation;
+        let snapshot = self.db.snapshot();
+        self.state.ongoing = snapshot.ongoing;
+        self.state.plugin = snapshot.plugin;
+        if prior != self.state.plugin.activation {
+            self.plugins.fields.clear();
+            self.list_plugins()?;
+        }
+        result
+    }
+    fn change_plugin(&mut self, c: Control) -> Result<()> {
         use Control::*;
         match c {
             Open => {
                 self.cancel_mic();
                 self.plugins.open = true;
+                self.plugins.resetting = false;
                 self.close_setup();
                 self.sound.open = false;
                 #[cfg(feature = "media")]
@@ -148,6 +176,7 @@ impl Scratch {
                 self.plugins.open = false;
                 self.plugins.review = None;
                 self.plugins.removing = None;
+                self.plugins.resetting = false;
             }
             Choose => self.plugins.request(|| {
                 let path = crate::files::choose(crate::files::Kind::Package)?;
@@ -159,13 +188,40 @@ impl Scratch {
                     .review
                     .take()
                     .ok_or(Error::Invalid("Review a package first"))?;
-                let root = self.db.run(|h| Ok(h.plugins.root.clone()))?;
+                let (doc, root) = self.db.run(move |h| {
+                    h.plugins.check_install(&doc.package)?;
+                    Ok((doc, h.plugins.root.clone()))
+                })?;
                 self.plugins
                     .request(move || Ok(Ready::Installed(Box::new(doc.install(&root)?))))?;
             }
             Cancel => {
                 self.plugins.review = None;
                 self.plugins.removing = None;
+                self.plugins.resetting = false;
+            }
+            ReviewReset => self.plugins.resetting = self.state.plugin.catalog_unavailable,
+            ResetCatalog => {
+                if !self.plugins.open || !self.plugins.resetting {
+                    return Err(Error::Invalid("Review the reset first"));
+                }
+                self.db.run(|h| {
+                    h.plugins.reset_catalog(&mut h.db)?;
+                    h.sync();
+                    Ok(())
+                })?;
+                self.plugins.resetting = false;
+                self.active.status =
+                    "Plugin list reset. Review packages before reinstalling.".into();
+                self.list_plugins()?;
+            }
+            RetryDisable => {
+                self.db.run(|h| {
+                    h.plugins.retry_disable(&mut h.db)?;
+                    h.sync();
+                    Ok(())
+                })?;
+                self.active.status = "Plugin will stay off when this profile opens.".into();
             }
             Enable(name) => self.db.run(move |h| h.enable(&name))?,
             Disable(owner) => self.db.run(move |h| h.disable(owner))?,
@@ -179,10 +235,9 @@ impl Scratch {
                     return Err(Error::Invalid("Choose the plugin to remove"));
                 }
                 let (package, root) = self.db.run(move |h| {
-                    Ok((
-                        h.plugins.uninstall(&mut h.db, &id, forget)?,
-                        h.plugins.root.clone(),
-                    ))
+                    let package = h.plugins.uninstall(&mut h.db, &id, forget)?;
+                    h.sync();
+                    Ok((package, h.plugins.root.clone()))
                 })?;
                 self.plugins.removing = None;
                 self.plugins.delete(package, root)?;
@@ -200,14 +255,6 @@ impl Scratch {
                 self.db.run(move |h| h.repeat(call, reply, owner, id))?
             }
         }
-        let prior = self.state.plugin.activation;
-        let snapshot = self.db.snapshot();
-        self.state.ongoing = snapshot.ongoing;
-        self.state.plugin = snapshot.plugin;
-        if prior != self.state.plugin.activation {
-            self.plugins.fields.clear();
-            self.list_plugins()?;
-        }
         Ok(())
     }
     pub(super) fn plugin_view(&self) -> Element<'_, Input, Theme, Renderer> {
@@ -219,6 +266,9 @@ impl Scratch {
         let mut body = column![].spacing(12);
         if let Some(problem) = live.problem {
             body = body.push(text(problem))
+        }
+        if live.disable_unsaved {
+            body = body.push(button("Keep disabled on startup").on_press(msg(RetryDisable)));
         }
         if let Some(doc) = &live.manifest {
             body = body
@@ -358,7 +408,18 @@ impl Scratch {
         }
         body=body.push(text("Local packages").size(22))
             .push(text("Installed packages stay off until enabled. Enabling a package runs trusted code on this computer whenever this profile opens. A single plugin can use stereo output at a time. Allow model actions separately in Setup › Tools.").size(15));
-        if panel.busy() {
+        if live.catalog_unavailable {
+            if panel.resetting {
+                body = body
+                    .push(text("Discard the saved plugin list and all startup permissions? Package files, gain settings and conversation history will remain. Review and reinstall each trusted package to use it again."))
+                    .push(row![
+                        button("Discard plugin list").on_press(msg(ResetCatalog)),
+                        button("Cancel").on_press(msg(Cancel))
+                    ].spacing(8));
+            } else {
+                body = body.push(button("Reset plugin list…").on_press(msg(ReviewReset)));
+            }
+        } else if panel.busy() {
             body = body.push(text("Checking local files…"))
         } else if let Some(review) = &panel.review {
             let m = &review.package.manifest;
@@ -467,7 +528,7 @@ impl Scratch {
                 ]
                 .spacing(8),
                 scrollable(body.padding(8)).height(Fill),
-                text(&self.active.status).size(15)
+                text(self.panel_status()).size(15)
             ]
             .height(Fill)
             .spacing(12),
@@ -475,4 +536,41 @@ impl Scratch {
         .padding(20)
         .into()
     }
+}
+
+#[test]
+fn resetting_a_broken_plugin_list_requires_confirmation_and_keeps_gain() -> Result<()> {
+    use Control::*;
+    let dir = tempfile::tempdir()?;
+    let profile = crate::profile::Profile::parse(dir.path(), std::iter::empty(), false)?;
+    let mut db = profile.open()?;
+    db.prefer("plugins", &"damaged")?;
+    db.prefer("plugin_gain.tone", &270)?;
+    drop(db);
+    let mut app = Scratch::profile(profile)?;
+    app.plugin_control(Open)?;
+    assert!(app.state.plugin.catalog_unavailable);
+    assert!(app.plugin_control(ResetCatalog).is_err());
+    app.plugin_control(ReviewReset)?;
+    app.plugin_control(Cancel)?;
+    assert!(app.plugin_control(ResetCatalog).is_err());
+    app.plugin_control(ReviewReset)?;
+    app.plugin_control(Close)?;
+    app.plugin_control(Open)?;
+    assert!(app.plugin_control(ResetCatalog).is_err());
+    assert_eq!(
+        app.db
+            .run(|h| h.db.preference::<String>("plugins"))?
+            .as_deref(),
+        Some("damaged")
+    );
+    app.plugin_control(ReviewReset)?;
+    app.plugin_control(ResetCatalog)?;
+    assert!(!app.state.plugin.catalog_unavailable && app.state.plugin.problem.is_none());
+    assert_eq!(app.state.plugin.activation, 0);
+    assert_eq!(
+        app.db.run(|h| h.db.preference::<u32>("plugin_gain.tone"))?,
+        Some(270)
+    );
+    Ok(())
 }

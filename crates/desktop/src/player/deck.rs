@@ -117,6 +117,14 @@ impl Deck {
         self.audio_clock = Some(clock);
         Ok(())
     }
+    pub fn reprime(&mut self, controls: &Gates, now: u64) -> Result<()> {
+        debug_assert!(self.audible());
+        self.command(Command::Seek(self.list.position_us), controls, now)?;
+        // Same item and position. Don't drop the device request and
+        // reset the recovery budget while video metadata is re-read.
+        self.has_audio = true;
+        Ok(())
+    }
     pub fn command(&mut self, cmd: Command, controls: &Gates, now: u64) -> Result<()> {
         use Command::*;
         let playing = self.running;
@@ -412,6 +420,9 @@ impl Deck {
                 return Ok(());
             };
             ready &= self.pump(device)?;
+            if self.sound.is_none() {
+                gates.queued_media(self.bus, self.epoch);
+            }
             ready &= self.pictures(self.list.position_us)?;
             gates.hold(self.bus, !ready);
         }

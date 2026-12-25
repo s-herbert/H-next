@@ -49,10 +49,28 @@ impl Mix {
         (self.tempo as u64) << 32 | self.pitch as u64
     }
 }
+#[derive(Clone, Copy, Default)]
+struct Start {
+    frame: u64,
+    pause_ns: u64,
+}
+impl Start {
+    fn for_piece(playback: &Playback, piece: Piece, break_ms: u32) -> Self {
+        Self {
+            frame: 0,
+            pause_ns: if playback.paragraph_break(piece) {
+                u64::from(break_ms) * 1_000_000
+            } else {
+                0
+            },
+        }
+    }
+}
 struct Pump {
-    // Absolute through-frames within one device lease. Alignment and
-    // cache records stay local to the individual synthesis request.
+    // The recording starts at 'base' on this device lease. After
+    // recovery only the suffix from 'start' enters the new lease.
     base: u64,
+    start: u64,
     tx: mpsc::SyncSender<(Vec<u8>, bool)>,
     rx: mpsc::Receiver<Vec<Sample>>,
     sent: usize,
@@ -61,11 +79,13 @@ struct Pump {
     ended: bool,
     rate: Arc<AtomicU64>,
     head: std::vec::IntoIter<Sample>,
+    // Device frames, including the intentional silence at the front.
+    written: usize,
     silence: usize,
     hz: u32,
 }
 impl Pump {
-    fn new(hz: u32, mix: Mix, break_ms: u32) -> Result<Self> {
+    fn new(hz: u32, mix: Mix, at: Start) -> Result<Self> {
         let (tx, input) = mpsc::sync_channel::<(Vec<u8>, bool)>(2);
         let (output, rx) = mpsc::sync_channel(2);
         let rate = Arc::new(AtomicU64::new(mix.rate()));
@@ -93,26 +113,35 @@ impl Pump {
             })?;
         Ok(Self {
             base: 0,
+            start: at.frame,
             tx,
             rx,
             rate,
-            sent: 0,
-            converted: 0,
+            sent: at.frame as usize * 2,
+            converted: at.frame,
             pending: None,
             ended: false,
             head: Default::default(),
-            silence: hz as usize * break_ms as usize / 1000,
+            written: 0,
+            silence: (at.pause_ns * u64::from(hz) / SECOND) as usize,
             hz,
         })
     }
-    fn fill(
-        &mut self,
-        port: &mut Port,
-        mix: Mix,
-        r: &Recording,
-        done: bool,
-        timed_through: u64,
-    ) -> Result<()> {
+    fn remaining_pause_ns(&self, queued: usize, successor: usize) -> u64 {
+        // Only the callback consumes frames. A successor can already be
+        // queued behind this recording. Older entries may precede it,
+        // so never restore more silence than the original break.
+        let consumed = (self.written + successor).saturating_sub(queued);
+        let left = self.silence.saturating_sub(consumed);
+        (left as u64 * SECOND).div_ceil(u64::from(self.hz))
+    }
+    fn source_frame(&self, through: u64) -> u64 {
+        self.start + through.saturating_sub(self.base)
+    }
+    fn device_frame(&self, frame: u64) -> u64 {
+        self.base + frame.saturating_sub(self.start)
+    }
+    fn feed(&mut self, mix: Mix, r: &Recording, done: bool) -> Result<()> {
         self.rate.store(mix.rate(), Ordering::Release);
         let bytes = r.pcm.len() & !1;
         while !self.ended && (bytes > self.sent || done) {
@@ -138,12 +167,23 @@ impl Pump {
                 }
             }
         }
+        Ok(())
+    }
+    fn fill(
+        &mut self,
+        port: &mut Port,
+        mix: Mix,
+        r: &Recording,
+        done: bool,
+        timed_through: u64,
+    ) -> Result<()> {
+        self.feed(mix, r, done)?;
         // Keep ~96ms in the quarter-second ring for responsive live changes.
         let available = port.space().saturating_sub(self.hz as usize * 154 / 1000);
         for _ in 0..available {
-            if self.silence > 0 {
+            if self.written < self.silence {
                 if port.send([0.; 2], self.base) {
-                    self.silence -= 1;
+                    self.written += 1;
                 }
                 continue;
             }
@@ -165,12 +205,12 @@ impl Pump {
             // The stretch worker can already have converted samples for
             // a word whose timestamps haven't arrived yet. Keep that
             // exact suffix here until the controller can cue it.
-            if timed_through == 0
+            if timed_through <= self.start
                 || self
                     .head
                     .as_slice()
                     .first()
-                    .is_some_and(|f| f.through > timed_through)
+                    .is_some_and(|f| self.start + f.through > timed_through)
             {
                 break;
             }
@@ -178,7 +218,8 @@ impl Pump {
                 if !port.send(f.pcm, self.base + f.through) {
                     return Err(Error::Invalid("Audio buffer overrun"));
                 }
-                self.converted = f.through;
+                self.written += 1;
+                self.converted = self.start + f.through;
             }
         }
         Ok(())
@@ -270,12 +311,23 @@ pub struct Voice {
     // takes ownership of the first recording after the last frame plays.
     repeat: Option<(Piece, Mapped)>,
     prefetch_error: Option<(Piece, Error)>,
+    retry_cache: u64,
     pump: Option<Pump>,
     joined: Option<(Piece, Pump)>,
+    restart: Option<Start>,
     epoch: u64,
     previous: Option<(Piece, String)>,
     #[cfg(test)]
     pub test_route: Option<String>,
+}
+enum AdvanceError {
+    Speech(Error),
+    Delivery(Error),
+}
+impl From<Error> for AdvanceError {
+    fn from(error: Error) -> Self {
+        Self::Speech(error)
+    }
 }
 impl Voice {
     pub fn probe(&self, db: &Store, p: &Providers, id: h_call::store::Id) -> Option<CacheProbe> {
@@ -374,6 +426,43 @@ impl Voice {
         }
         self.cancel(output)
     }
+    /// Output has retired the old device. Keep both authorized jobs and
+    /// their PCM even with caching disabled. Only the sample-rate-specific
+    /// workers and the old device's through-frame coordinates are invalid.
+    pub fn route_lost(&mut self, output: &Output, playback: &mut Playback) {
+        let pump = self.pump.take();
+        let joined = self.joined.take();
+        let prior = self.restart.take();
+        if let Some(load) = &self.active
+            && let Some(from) = playback.restart_sentence(load.piece)
+        {
+            let mut start = prior
+                .unwrap_or_else(|| Start::for_piece(playback, load.piece, self.settings.break_ms));
+            start.frame = from;
+            if let Some(pump) = pump {
+                start.pause_ns = output
+                    .retired_voice_queue()
+                    .filter(|&(epoch, _)| epoch == self.epoch)
+                    .map_or(0, |(_, queued)| {
+                        let successor = joined.as_ref().map_or(0, |(_, next)| next.written);
+                        pump.remaining_pause_ns(queued, successor)
+                    });
+            }
+            self.restart = Some(start);
+            self.epoch = output.controls.epoch(VOICE);
+            output.controls.timing.record(Timing::Voice {
+                epoch: self.epoch,
+                cached: load.cached,
+            });
+            if load.job.is_none() && !load.dirty {
+                output.controls.timing.record(Timing::Sealed {
+                    epoch: self.epoch,
+                    from: 0,
+                    frames: load.record.frames() - from,
+                });
+            }
+        }
+    }
     pub fn cancel(&mut self, output: &Output) {
         output.controls.end_tail();
         self.reset(output);
@@ -386,20 +475,42 @@ impl Voice {
         self.next = None;
         self.repeat = None;
         self.prefetch_error = None;
+        self.retry_cache = 0;
         self.pump = None;
         self.joined = None;
+        self.restart = None;
         self.previous = None;
     }
-    pub(crate) fn base(&self) -> u64 {
-        self.pump.as_ref().map_or(0, |pump| pump.base)
+    pub(crate) fn source_frame(&self, through: u64) -> u64 {
+        self.pump
+            .as_ref()
+            .map_or(through, |pump| pump.source_frame(through))
     }
-    fn advance(&mut self, now: u64, p: &mut Playback, s: &mut Services<'_>) -> Result<()> {
+    pub(crate) fn device_frame(&self, frame: u64) -> u64 {
+        self.pump
+            .as_ref()
+            .map_or(frame, |pump| pump.device_frame(frame))
+    }
+    fn advance(
+        &mut self,
+        now: u64,
+        p: &mut Playback,
+        s: &mut Services<'_>,
+    ) -> std::result::Result<(), AdvanceError> {
+        if p.awaiting_adjacent_speech() {
+            // A pending presentation write temporarily leaves no playable
+            // piece. Drain the authorized request and keep the previous PCM
+            // for an identical successor. Only playback can release it.
+            self.poll_prefetch(s);
+            return Ok(());
+        }
         if self
             .active
             .as_ref()
             .is_some_and(|x| p.piece() != Some(x.piece))
         {
             let old = self.active.take().unwrap();
+            self.restart = None;
             if let Some((piece, pump)) = self
                 .joined
                 .take()
@@ -478,6 +589,9 @@ impl Voice {
             }
         }
         if self.active.is_none() && self.settings.cache {
+            if now < self.retry_cache {
+                return Ok(());
+            }
             p.reuse_cached_replay(s.db, |text| {
                 self.settings
                     .synthesis(&self.aliases.apply(text).spoken, None)
@@ -489,7 +603,7 @@ impl Voice {
         if self.active.is_none() {
             self.epoch = s.output.controls.cut(VOICE);
             if let Some((_, e)) = self.prefetch_error.take().filter(|(id, _)| *id == piece) {
-                return Err(e);
+                return Err(e.into());
             }
             let prev = self
                 .previous
@@ -516,7 +630,7 @@ impl Voice {
         }
         let load = self.active.as_mut().unwrap();
         if let Some(e) = load.problem {
-            return Err(Error::Invalid(e));
+            return Err(Error::Invalid(e).into());
         }
         load.poll(s.db, self.settings.cache, &mut self.warning)?;
         let sealed = load.job.is_none();
@@ -530,7 +644,7 @@ impl Voice {
                 s.output.controls.timing.record(Timing::Sealed {
                     epoch: self.epoch,
                     from: self.pump.as_ref().map_or(0, |pump| pump.base),
-                    frames,
+                    frames: frames - self.restart.unwrap_or_default().frame,
                 })
             }
             load.dirty = false;
@@ -547,22 +661,18 @@ impl Voice {
             }
             if self.pump.is_none() {
                 s.output.controls.expect_voice(self.epoch);
-                self.pump = Some(Pump::new(
-                    rate,
-                    self.mix,
-                    if !p.paragraph_break(piece) {
-                        0
-                    } else {
-                        self.settings.break_ms
-                    },
-                )?);
-            }
-            if (cfg!(test) || s.output.controls.timing.active()) && p.timed_through(piece) > 0 {
-                s.output.controls.mark_ready(self.epoch, now);
+                let start = self
+                    .restart
+                    .unwrap_or_else(|| Start::for_piece(p, piece, self.settings.break_ms));
+                self.pump = Some(Pump::new(rate, self.mix, start)?);
             }
             let pump = self.pump.as_mut().unwrap();
-            pump.fill(port, self.mix, &load.record, sealed, p.timed_through(piece))?;
-            if pump.ended && pump.converted == frames {
+            let timed_through = p.timed_through(piece);
+            if (cfg!(test) || s.output.controls.timing.active()) && timed_through > pump.start {
+                s.output.controls.mark_ready(self.epoch, now);
+            }
+            pump.fill(port, self.mix, &load.record, sealed, timed_through)?;
+            if pump.ended {
                 // Only a sealed, prepared recording in this same speech
                 // step can share the ring. An action or clip change always
                 // ends this lease. Identical inputs reuse the active PCM.
@@ -583,13 +693,14 @@ impl Voice {
                     && self.prefetch_error.is_none()
                 {
                     if self.joined.is_none() {
-                        let gap = if p.paragraph_break(upcoming) {
-                            self.settings.break_ms
-                        } else {
-                            0
-                        };
+                        let start = Start::for_piece(p, upcoming, self.settings.break_ms);
                         let mut prepare = || -> Result<_> {
-                            let prepared = Pump::new(rate, self.mix, gap)?;
+                            let mut prepared = Pump::new(rate, self.mix, start)?;
+                            // Once all input is with the current worker, let
+                            // its successor convert bounded blocks in parallel.
+                            // Waiting for the last output block leaves only
+                            // the device ring to cover worker startup jitter.
+                            prepared.feed(self.mix, record, true)?;
                             let labels = map.align(&record.alignment, record.frames(), true);
                             if !p.join_recording(upcoming, record.frames(), labels)? {
                                 return Err(Error::Invalid("Speech continuation changed"));
@@ -598,15 +709,21 @@ impl Voice {
                         };
                         match prepare() {
                             Ok(mut prepared) => {
-                                prepared.base = pump.base + frames;
+                                prepared.base = pump.device_frame(frames);
                                 self.joined = Some((upcoming, prepared));
-                                port.begin_span();
                                 s.output.controls.extend_voice(self.epoch);
                             }
                             Err(e) => self.prefetch_error = Some((upcoming, e)),
                         }
                     }
-                    if let Some((_, prepared)) = &mut self.joined {
+                    if pump.converted == frames
+                        && let Some((_, prepared)) = &mut self.joined
+                    {
+                        // No successor PCM (or paragraph pause) may enter
+                        // the ring before the last frame of the first piece.
+                        if prepared.written == 0 {
+                            port.begin_span();
+                        }
                         let count = record.frames();
                         prepared.fill(port, self.mix, record, true, count)?;
                         if prepared.ended && prepared.converted == count {
@@ -614,27 +731,29 @@ impl Voice {
                         }
                     }
                 }
-                if self.joined.is_none() {
+                if pump.converted == frames && self.joined.is_none() {
                     s.output.controls.queued_voice(self.epoch);
                 }
             }
-            let base = pump.base;
-            let mut frame = port.position().saturating_sub(base).min(frames);
+            let mut frame = pump.source_frame(port.position()).min(frames);
             // An internal request boundary cannot release an effect. Keep
             // the jitter allowance for the last sample of each separate
             // device lease, including all pending speech before an action.
             if self.joined.is_none() && frame == frames && now < port.end_ns() + SECOND / 250 {
                 frame = frame.saturating_sub(1)
             }
-            if frame > 0 {
+            if frame > pump.start {
                 p.presented(s.db, piece, frame, now, |start, end| {
-                    port.audible(base + start, base + end)
-                })?;
+                    start >= pump.start
+                        && port.audible(pump.device_frame(start), pump.device_frame(end))
+                })
+                .map_err(AdvanceError::Delivery)?;
             }
         }
         if self.next.is_none()
             && self.repeat.is_none()
             && self.prefetch_error.is_none()
+            && now >= self.retry_cache
             && p.piece() == Some(piece)
             && let Some((future, text)) = p.voice_job(1)
         {
@@ -648,10 +767,15 @@ impl Voice {
                 // A prefetch error must not cut off the current sentence.
                 match self.load(future, map, key, p.replay_mode(future.clip), s) {
                     Ok(load) => self.next = Some(load),
+                    Err(Error::Database(_)) => self.retry_cache = now.saturating_add(SECOND / 4),
                     Err(err) => self.prefetch_error = Some((future, err)),
                 }
             }
         }
+        self.poll_prefetch(s);
+        Ok(())
+    }
+    fn poll_prefetch(&mut self, s: &mut Services<'_>) {
         if let Some(next) = &mut self.next
             && next.problem.is_none()
             && let Err(err) = next.poll(s.db, self.settings.cache, &mut self.warning)
@@ -662,7 +786,6 @@ impl Voice {
             });
             next.job = None;
         }
-        Ok(())
     }
     pub fn tick(
         &mut self,
@@ -682,14 +805,25 @@ impl Voice {
             }
             Ok(())
         });
-        if let Err(e) = result {
-            self.interrupt(s.output, p);
-            if let Some(piece) = p.piece() {
-                p.failed(s.db, piece, Failure::Speech)?;
+        match result {
+            // A failed journal write leaves delivery pending. Retrying
+            // must not turn it into failed speech or cancel later steps.
+            Err(AdvanceError::Delivery(e)) => Err(e),
+            // An unavailable cache is neither a miss nor a synthesis
+            // failure. Keep the piece and its dependencies in place.
+            Err(AdvanceError::Speech(e @ Error::Database(_))) => {
+                self.retry_cache = now.saturating_add(SECOND / 4);
+                Err(e)
             }
-            return Ok(Some(e.to_string()));
+            Err(AdvanceError::Speech(e)) => {
+                self.interrupt(s.output, p);
+                if let Some(piece) = p.piece() {
+                    p.failed(s.db, piece, Failure::Speech)?;
+                }
+                Ok(Some(e.to_string()))
+            }
+            Ok(()) => Ok(self.warning.take()),
         }
-        Ok(self.warning.take())
     }
 }
 pub struct Services<'a> {

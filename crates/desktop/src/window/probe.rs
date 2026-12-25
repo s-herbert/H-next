@@ -72,8 +72,13 @@ impl Display {
         this
     }
     pub fn paint(&mut self, s: &Scratch) -> Duration {
+        self.paint_timed(s).2
+    }
+    /// Cumulative times through widget layout, submission and GPU completion.
+    pub fn paint_timed(&mut self, s: &Scratch) -> (u64, u64, Duration) {
         let start = Instant::now();
         self.widgets.draw(s, &mut self.renderer, &self.viewport);
+        let widgets = start.elapsed().as_nanos() as u64;
         self.renderer
             .present(Some(BACKGROUND), FORMAT, &self.target, &self.viewport);
         let submitted = start.elapsed().as_nanos() as u64;
@@ -83,7 +88,7 @@ impl Display {
             .unwrap();
         self.submit = (self.submit * 7 + submitted.min(20_000_000)) / 8;
         s.display_feedback(self.submit + PERIOD_NS / 2);
-        start.elapsed()
+        (widgets, submitted, start.elapsed())
     }
 }
 

@@ -6,7 +6,7 @@ use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 use h_call::{
-    audio::{Pair, SECOND, nanos},
+    audio::{Pair, PeakLimiter, SECOND, nanos},
     store::{Error, Result},
     voice_fx::{Preset, Returns},
 };
@@ -26,9 +26,15 @@ pub const VIDEO: usize = 1;
 #[cfg(feature = "media")]
 pub const MUSIC: usize = 2;
 const COUNT: usize = VIDEO + h_call::media::DECKS;
+const DECLICK_MS: usize = 20;
+const PAIR_PAUSE_MS: usize = 400;
+const SIGNAL_CUT_MS: usize = 5;
 
 struct Controls {
     generation: AtomicU64,
+    // A full source is queued for this generation. Never infer an end
+    // from a short packet or a temporarily empty decoder ring.
+    queued: AtomicU64,
     gain: AtomicU32,
     peak: AtomicU32,
     held: AtomicBool,
@@ -37,6 +43,7 @@ impl Default for Controls {
     fn default() -> Self {
         Self {
             generation: AtomicU64::new(1),
+            queued: AtomicU64::new(0),
             gain: AtomicU32::new(850),
             peak: AtomicU32::new(0),
             held: AtomicBool::new(false),
@@ -71,7 +78,6 @@ pub struct Gates {
     ready_epoch: AtomicU64,
     ready_time: AtomicU64,
     voice_stream: AtomicU64,
-    voice_queued: AtomicU64,
     voice_gap: AtomicU64,
     voice_end_epoch: AtomicU64,
     voice_end_ns: AtomicU64,
@@ -103,7 +109,7 @@ impl Gates {
         }
         if bus == VOICE {
             self.cut_epoch.store(0, Release);
-            self.cut_ms.store(crate::scratch::stamp() as u64, Release);
+            self.cut_ms.store(crate::timing::stamp() as u64, Release);
             self.cut_epoch.store(epoch, Release);
             self.timing.record(Timing::Cut { epoch });
         }
@@ -147,12 +153,16 @@ impl Gates {
         self.voice_stream.store(epoch, Release)
     }
     pub fn extend_voice(&self, epoch: u64) {
-        let _ = self
-            .voice_queued
+        let _ = self.buses[VOICE]
+            .queued
             .compare_exchange(epoch, 0, AcqRel, Acquire);
     }
     pub fn queued_voice(&self, epoch: u64) {
-        self.voice_queued.store(epoch, Release)
+        self.buses[VOICE].queued.store(epoch, Release)
+    }
+    #[cfg(any(feature = "media", test))]
+    pub fn queued_media(&self, bus: usize, epoch: u64) {
+        self.buses[bus].queued.store(epoch, Release)
     }
     pub fn voice_gap(&self) -> bool {
         self.voice_gap.load(Acquire) == self.epoch(VOICE)
@@ -234,9 +244,77 @@ impl Mark {
 }
 #[derive(Default)]
 struct Health {
+    started: AtomicBool,
     fault: AtomicBool,
     heartbeat: AtomicU64,
 }
+
+// Retarget from the instantaneous gain, including a reversal between two
+// callbacks. Count device frames, independent of callback size or source rate.
+struct Ramp {
+    value: f32,
+    target: f32,
+    left: usize,
+}
+impl Ramp {
+    fn steady(value: f32) -> Self {
+        Self {
+            value,
+            target: value,
+            left: 0,
+        }
+    }
+    fn to(&mut self, target: f32, frames: usize) {
+        if self.target != target {
+            self.target = target;
+            self.left = frames;
+        }
+    }
+    fn next(&mut self) -> f32 {
+        if self.left > 0 {
+            self.value += (self.target - self.value) / self.left as f32;
+            self.left -= 1;
+        }
+        self.value
+    }
+}
+
+// A paused or cancelled bus cannot supply even one more frame. Release
+// only the last mixed stereo value, never the queue or the effect history.
+// Restarting during that release blends from the actual last output.
+#[derive(Default)]
+struct Declick {
+    last: [f32; 2],
+    from: [f32; 2],
+    live: bool,
+    duration: usize,
+    left: usize,
+}
+impl Declick {
+    fn switch(&mut self, live: bool, frames: usize) {
+        if self.live != live {
+            self.live = live;
+            self.restart(frames);
+        }
+    }
+    fn restart(&mut self, frames: usize) {
+        self.from = self.last;
+        self.duration = frames;
+        self.left = frames;
+    }
+    fn render(&mut self, mut signal: [f32; 2]) -> [f32; 2] {
+        if self.left != 0 {
+            self.left -= 1;
+            let previous = self.left as f32 / self.duration as f32;
+            for (sample, from) in signal.iter_mut().zip(self.from) {
+                *sample += (from - *sample) * previous;
+            }
+        }
+        self.last = signal;
+        signal
+    }
+}
+
 struct Reader {
     queue: Consumer<Frame>,
     epoch: u64,
@@ -246,14 +324,23 @@ struct Reader {
     consumed: usize,
     gain: f32,
     peak: f32,
+    held: bool,
+    end: Option<usize>,
+    edge: usize,
+    release: Ramp,
+    declick: Declick,
 }
 impl Reader {
-    fn begin(&mut self, controls: &Controls, frames: usize, paused: bool) -> u64 {
+    fn begin(&mut self, controls: &Controls, frames: usize, paused: bool, fade: usize) -> u64 {
         let epoch = controls.generation.load(Acquire);
+        self.gain = controls.gain.load(Relaxed) as f32 * 0.001;
+        self.held = paused || controls.held.load(Acquire);
         if self.epoch != epoch {
             self.through = 0;
             self.epoch = epoch;
-            self.level = 0.
+            self.level = self.gain;
+            self.release = Ramp::steady(1.);
+            self.declick.switch(false, fade);
         }
         // Limit work even after repeatedly skipping a full queue.
         for _ in 0..(frames * 2).max(128) {
@@ -263,42 +350,97 @@ impl Reader {
                 break;
             }
         }
-        self.ready = if paused
-            || controls.held.load(Acquire)
-            || !self.queue.peek().is_ok_and(|p| p.epoch == epoch)
-        {
+        let sealed = controls.queued.load(Acquire) == epoch;
+        let available = if self.held || !self.queue.peek().is_ok_and(|p| p.epoch == epoch) {
             0
         } else {
-            self.queue.slots().min(frames)
+            self.queue.slots()
         };
+        self.ready = available.min(frames);
+        self.end = sealed.then_some(available);
+        if self.ready != 0 && !self.declick.live {
+            // Give short clips room for both edges. Keep tiny impulses
+            // quiet instead of snapping up to full gain for one sample.
+            self.edge = if sealed && self.declick.left == 0 {
+                (available / 2).clamp(fade / 10, fade)
+            } else {
+                fade
+            };
+        }
+        if !sealed || available > self.edge {
+            self.release.to(1., fade);
+        }
         self.consumed = 0;
         self.peak = 0.;
-        self.gain = controls.gain.load(Relaxed) as f32 * 0.001;
         self.through
     }
-    fn frame(&mut self, mix: &mut [f32; 2], mute: bool, step: f32) -> bool {
+    fn read(&mut self, step: f32) -> Option<Frame> {
         if self.ready == 0 {
-            return false;
+            return None;
         }
         if !self.queue.peek().is_ok_and(|p| p.epoch == self.epoch) {
             self.ready = 0;
-            return false;
+            return None;
         }
-        let Ok(f) = self.queue.pop() else {
-            return false;
-        };
+        let mut f = self.queue.pop().ok()?;
         self.ready -= 1;
         self.consumed += 1;
+        if let Some(left) = &mut self.end {
+            // A one-frame source only has room for the (attenuated)
+            // attack. Suppressing that frame would erase it entirely.
+            if *left <= self.edge && (*left > 1 || self.through != 0) {
+                self.release.to(0., *left);
+            }
+            *left -= 1;
+        }
         self.through = f.through;
         self.level += (self.gain - self.level).clamp(-step, step);
-        if !mute {
-            self.peak = self
-                .peak
-                .max(self.level * f.pcm[0].abs().max(f.pcm[1].abs()));
-            mix[0] += self.level * f.pcm[0];
-            mix[1] += self.level * f.pcm[1];
+        let gain = self.level * self.release.next();
+        f.pcm = f.pcm.map(|sample| sample * gain);
+        Some(f)
+    }
+    fn frame(
+        &mut self,
+        mix: &mut [f32; 2],
+        fx: Option<&mut Returns>,
+        mute: bool,
+        step: f32,
+        fade: usize,
+    ) -> bool {
+        let frame = self.read(step);
+        let boundary = frame.is_some_and(|f| f.boundary);
+        if mute {
+            self.declick = Declick::default();
+            return boundary;
         }
-        f.boundary
+        let live = !self.held && (frame.is_some() || fx.as_ref().is_some_and(|f| f.active()));
+        self.declick
+            .switch(live, if live { self.edge } else { fade });
+        if !live && self.declick.left == 0 {
+            return boundary;
+        }
+        let mut signal = frame.map_or([0.; 2], |f| f.pcm);
+        let ringing = if live && let Some(fx) = fx {
+            signal = fx.process(signal);
+            fx.active()
+        } else {
+            false
+        };
+        let output = self.declick.render(signal);
+        // A sealed source already tapered inside its own span. Only a
+        // real effect return or unfinished crossfade can outlive it.
+        if frame.is_some()
+            && self.end == Some(0)
+            && !ringing
+            && (self.declick.left == 0 || self.declick.from == [0.; 2])
+        {
+            self.declick = Declick::default();
+        }
+        for (dst, sample) in mix.iter_mut().zip(output) {
+            self.peak = self.peak.max(sample.abs());
+            *dst += sample;
+        }
+        boundary
     }
 }
 
@@ -324,6 +466,9 @@ struct Callback {
     effect_epoch: u64,
     pair_epoch: u64,
     pair_gain: f32,
+    pair_pause: Ramp,
+    pair_cut: Declick,
+    limiter: PeakLimiter,
     rate: u32,
     clock: Calibration,
     master: f32,
@@ -374,9 +519,10 @@ impl Callback {
             return;
         }
         let time = time.unwrap();
+        self.health.started.store(true, Release);
         let count = out.len() / channels;
         let paused = self.controls.held.load(Acquire);
-        let voice_held = self.controls.buses[VOICE].held.load(Acquire);
+        let fade = self.rate as usize * DECLICK_MS / 1000;
         let effect_epoch = self.controls.effect_epoch.load(Acquire);
         if effect_epoch != self.effect_epoch {
             self.fx.reset(self.controls.effect());
@@ -388,11 +534,7 @@ impl Callback {
         let mut marks = [Mark::default(); COUNT];
         let mut voice_end = None;
         for (i, r) in self.input.iter_mut().enumerate() {
-            let from = r.begin(
-                &self.controls.buses[i],
-                count,
-                paused || (i == VOICE && voice_held),
-            );
+            let from = r.begin(&self.controls.buses[i], count, paused, fade);
             marks[i] = Mark {
                 output_frame: self.output_frame,
                 epoch: r.epoch,
@@ -406,12 +548,12 @@ impl Callback {
             };
         }
         let voice = &mut self.input[VOICE];
-        if !paused && !voice_held && self.controls.voice_stream.load(Acquire) == voice.epoch {
+        if !voice.held && self.controls.voice_stream.load(Acquire) == voice.epoch {
             let gap = self.controls.voice_gap.load(Relaxed) == voice.epoch;
             // A single late packet can be a few samples. Rebuild forty
             // milliseconds, or take the final short suffix immediately.
             // Keep the rest of the mix running on its own clocks.
-            let sealed = self.controls.voice_queued.load(Acquire) == voice.epoch;
+            let sealed = voice.end.is_some();
             let ready = voice.queue.slots();
             if !sealed && (gap || voice.through == 0) && ready < self.rate as usize / 25 {
                 voice.ready = 0;
@@ -423,12 +565,26 @@ impl Callback {
         }
         let owner = self.controls.pair.load(Acquire);
         if owner != self.pair_epoch {
+            // Revoke the oscillator immediately. Only the last output
+            // value survives for a short release. Repeat revocations
+            // cannot extend it or advance the owner's sample counter.
+            if self.pair.active() {
+                self.pair_cut
+                    .restart(self.rate as usize * SIGNAL_CUT_MS / 1000);
+            }
             self.pair.clear();
             self.pair_epoch = owner
         }
-        // An individual hold freezes oscillator phase, fades and the
-        // signal clock. Retuning may update the settings in silence.
-        let pair_held = self.controls.pair_held();
+        // Freeze signal time and automation immediately. During the
+        // audible release only the two carrier phases keep advancing.
+        let pair_held = paused || self.controls.pair_held();
+        if !self.pair.active() {
+            self.pair_pause = Ramp::steady(if pair_held { 0. } else { 1. });
+        }
+        self.pair_pause.to(
+            if pair_held { 0. } else { 1. },
+            self.rate as usize * PAIR_PAUSE_MS / 1000,
+        );
         let mut confirmed = None;
         let mut peak = 0f32;
         let mut emitted = 0u64;
@@ -452,56 +608,57 @@ impl Callback {
         }
         for (index, frame) in out.chunks_exact_mut(channels).enumerate() {
             let mut mix = [0.; 2];
-            if !paused {
-                let before = self.input[VOICE].through;
-                if self.input[VOICE].frame(&mut mix, mute, step) && index > 0 {
-                    // A stretch hop can change the slope of the source
-                    // clock. Its first sample can also follow a break in
-                    // the middle of this very device buffer.
-                    let boundary = time + nanos(index as u64, self.rate);
-                    let m = &mut marks[VOICE];
-                    if before > m.from {
-                        let mut early = [Mark::default(); COUNT];
-                        early[VOICE] = Mark {
-                            through: before,
-                            end: boundary,
-                            ..*m
-                        };
-                        if m.audible {
-                            voice_end = Some(boundary);
-                        }
-                        if self.reports.push(early).is_err() {
-                            self.health.fault.store(true, Release);
-                        }
+            let before = self.input[VOICE].through;
+            if self.input[VOICE].frame(&mut mix, Some(&mut self.fx), mute, step, fade) && index > 0
+            {
+                // A stretch hop can change the slope of the source
+                // clock. Its first sample can also follow a break in
+                // the middle of this very device buffer.
+                let boundary = time + nanos(index as u64, self.rate);
+                let m = &mut marks[VOICE];
+                if before > m.from {
+                    let mut early = [Mark::default(); COUNT];
+                    early[VOICE] = Mark {
+                        through: before,
+                        end: boundary,
+                        ..*m
+                    };
+                    if m.audible {
+                        voice_end = Some(boundary);
                     }
-                    m.output_frame = self.output_frame + index as u64;
-                    m.from = before;
-                    m.time = boundary;
+                    if self.reports.push(early).is_err() {
+                        self.health.fault.store(true, Release);
+                    }
                 }
-                if !mute && !voice_held {
-                    mix = self.fx.process(mix)
-                }
-                for r in &mut self.input[1..] {
-                    r.frame(&mut mix, false, step);
-                }
-                if self.pair.active() && !pair_held {
-                    self.pair_gain += (gain - self.pair_gain).clamp(-step, step);
-                    let mut stereo = [0.; 2];
+                m.output_frame = self.output_frame + index as u64;
+                m.from = before;
+                m.time = boundary;
+            }
+            for r in &mut self.input[1..] {
+                r.frame(&mut mix, None, false, step, fade);
+            }
+            let mut stereo = [0.; 2];
+            if self.pair.active() && (!pair_held || self.pair_pause.left != 0) {
+                self.pair_gain += (gain - self.pair_gain).clamp(-step, step);
+                if pair_held {
+                    self.pair.coast(&mut stereo, self.rate);
+                } else {
                     self.pair.mix(&mut stereo, self.rate);
-                    for (sample, tone) in mix.iter_mut().zip(stereo) {
-                        let signal = tone * self.pair_gain;
-                        peak = peak.max(signal.abs());
-                        *sample += signal;
-                    }
                     emitted += 1;
-                } else if !pair_held {
-                    self.pair_gain = gain;
                 }
+                let level = self.pair_gain * self.pair_pause.next();
+                for tone in &mut stereo {
+                    *tone *= level;
+                    peak = peak.max(tone.abs());
+                }
+            } else if !pair_held {
+                self.pair_gain = gain;
+            }
+            for (sample, tone) in mix.iter_mut().zip(self.pair_cut.render(stereo)) {
+                *sample += tone;
             }
             self.master += (target - self.master).clamp(-step, step);
-            for x in &mut mix {
-                *x = (*x * self.master).clamp(-1., 1.)
-            }
+            let mix = self.limiter.process(mix.map(|v| v * self.master));
             if channels == 1 {
                 frame[0] = T::from_sample((mix[0] + mix[1]) * 0.5);
             } else {
@@ -775,6 +932,11 @@ impl Device {
                 peak: 0.,
                 ready: 0,
                 consumed: 0,
+                held: false,
+                end: None,
+                edge: rate as usize * DECLICK_MS / 1000,
+                release: Ramp::steady(1.),
+                declick: Declick::default(),
             })
             .collect::<Vec<_>>()
             .try_into()
@@ -793,6 +955,9 @@ impl Device {
             effect_epoch: u64::MAX,
             pair_epoch: 0,
             pair_gain: 1.,
+            pair_pause: Ramp::steady(1.),
+            pair_cut: Declick::default(),
+            limiter: PeakLimiter::new(rate),
             clock: Calibration::default(),
             master: 1.,
         };
@@ -952,6 +1117,9 @@ fn connect<T: SizedSample + FromSample<f32>>(
     .map_err(|_| Error::Invalid("Could not open audio output"))
 }
 
+mod route;
+pub(crate) use route::Route;
+
 /// Opening and closing the route are allowed to block only on the adapter
 /// thread. No CPAL access at all until an explicit audio source needs it.
 pub struct Output {
@@ -960,6 +1128,8 @@ pub struct Output {
     connecting: Option<(u64, mpsc::Receiver<Result<Device>>)>,
     origin: Instant,
     last_use: u64,
+    recovery: Option<route::Recovery>,
+    retired_voice: Option<(u64, usize)>,
 }
 impl Output {
     pub fn new(controls: Arc<Gates>, origin: Instant) -> Self {
@@ -969,6 +1139,8 @@ impl Output {
             device: None,
             connecting: None,
             last_use: 0,
+            recovery: None,
+            retired_voice: None,
         }
     }
     pub fn poll(&mut self, now: u64, needed: bool) -> Result<()> {
@@ -1018,7 +1190,7 @@ impl Output {
         Ok(())
     }
     pub fn speech_cut(&self, epoch: u64) -> h_call::store::SpeechCut {
-        let wall = crate::scratch::stamp();
+        let wall = crate::timing::stamp();
         let now = self.origin.elapsed().as_nanos() as i128;
         let read = |tag: &AtomicU64, value: &AtomicU64| -> Option<u64> {
             if tag.load(Acquire) != epoch {
@@ -1039,7 +1211,19 @@ impl Output {
     pub fn running(&self) -> bool {
         self.device.is_some() || self.connecting.is_some()
     }
+    /// The final producer-side count includes any paragraph silence
+    /// still waiting for the callback. Only use it for the matching epoch.
+    pub fn retired_voice_queue(&self) -> Option<(u64, usize)> {
+        self.retired_voice
+    }
     fn close(&mut self) {
+        if let Some(device) = &self.device {
+            // Closing the driver is asynchronous. A late callback from a
+            // retiring route must only zero its own buffer.
+            device.health.fault.store(true, Release);
+            let port = &device.ports[VOICE];
+            self.retired_voice = Some((port.epoch, port.queue.buffer().capacity() - port.space()));
+        }
         for i in 0..COUNT {
             self.controls.cut(i);
         }
@@ -1062,8 +1246,22 @@ impl Drop for Output {
 pub(crate) struct Fake(Callback, pub u64);
 #[cfg(test)]
 impl Fake {
+    /// The live controller can have been running for seconds before a test
+    /// needs sound. Start both the callback and idle clocks at attachment.
+    /// Deterministic mixer tests use attach() with their own zero-based clock.
+    pub fn attach_live(output: &mut Output, rate: u32) -> Self {
+        let mut driver = Self::attach(output, rate);
+        driver.1 = output.origin.elapsed().as_nanos() as u64;
+        output.last_use = driver.1;
+        driver
+    }
     pub fn attach(output: &mut Output, rate: u32) -> Self {
-        let (device, cb) = Device::build(rate, 2, output.controls.clone(), 0);
+        let (device, cb) = Device::build(
+            rate,
+            2,
+            output.controls.clone(),
+            output.origin.elapsed().as_nanos() as u64,
+        );
         output.device = Some(device);
         Self(cb, 0)
     }
@@ -1099,6 +1297,26 @@ impl Fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_late_fixture_attachment_has_its_own_idle_window() -> Result<()> {
+        let mut out = Output::new(
+            Gates::new(),
+            Instant::now() - std::time::Duration::from_secs(5),
+        );
+        let mut driver = Fake::attach_live(&mut out, 48_000);
+        let start = driver.1;
+        assert!(start >= 5 * SECOND);
+        driver.write(&mut [0.; 960], 10_000_000);
+        out.poll(start, false)?;
+        assert!(out.device.is_some());
+        // Continue supplying callbacks. The normal idle close still applies.
+        driver.1 = start + 2 * SECOND + 1;
+        driver.write(&mut [0.; 960], 10_000_000);
+        out.poll(driver.1, false)?;
+        assert!(out.device.is_none());
+        Ok(())
+    }
+
     #[test]
     fn presentation_deadlines_have_no_projection_past_submitted_audio() {
         let mut out = Output::new(Gates::new(), Instant::now());
@@ -1262,16 +1480,15 @@ mod tests {
         fake.write(&mut block, 0);
         gates.hold(VOICE, true);
         fake.write(&mut block, 0);
-        assert!(
-            block
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .all(|f| f[0] == 0. && f[1] > 0.)
-        );
+        assert_eq!(fake.voice_span(), (gates.epoch(VOICE), 480, 0));
+        assert_eq!(fake.0.input[VIDEO].through, 960);
+        assert!(block[0].abs() > block[958].abs() && block[959] > 0.);
         gates.pause(true);
+        fake.write(&mut [0.; 1920], 0);
         fake.write(&mut block, 0);
         assert!(block.iter().all(|x| *x == 0.));
+        assert!(gates.ringing());
+        assert_eq!(fake.0.input[VIDEO].through, 960);
         gates.pause(false);
         fake.write(&mut block, 0);
         assert!(
@@ -1283,7 +1500,8 @@ mod tests {
         );
         gates.hold(VOICE, false);
         fake.write(&mut block, 0);
-        assert!(block.as_chunks::<2>().0.iter().any(|f| f[0] > 0.));
+        assert_eq!(fake.voice_span(), (gates.epoch(VOICE), 960, 480));
+        assert!(block.as_chunks::<2>().0.iter().any(|f| f[0] != 0.));
     }
     #[test]
     fn presenter_obeys_latency_gaps_and_per_bus_generations() {
@@ -1295,6 +1513,7 @@ mod tests {
             assert!(dev.port(VOICE).send([0.4; 2], n * 2 / 3));
             assert!(dev.port(VIDEO).send([0., 0.1], n));
         }
+        gates.queued_voice(gates.epoch(VOICE));
         let mut block = [0.; 960];
         gates.mute(true);
         gates.hold(VIDEO, true);
@@ -1325,6 +1544,9 @@ mod tests {
         dev.poll(62_000_000).unwrap();
         assert_eq!(dev.port(VIDEO).position(), 0);
         assert_eq!(dev.port(VOICE).position(), 480);
+        assert!(block[1] > block[959] && block[959] > 0.);
+        fake.write(&mut block, 20_000_000);
+        fake.write(&mut block, 20_000_000);
         assert!(block.iter().all(|x| *x == 0.));
         fake.disconnect();
         assert!(output.poll(64_000_000, true).is_err());
@@ -1502,3 +1724,5 @@ mod tests {
 
 #[cfg(test)]
 mod clock_tests;
+#[cfg(test)]
+mod fade_tests;

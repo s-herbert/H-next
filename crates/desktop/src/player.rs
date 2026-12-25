@@ -107,11 +107,15 @@ pub struct Player {
     decks: [Deck; DECKS],
     dirty: bool,
     saved: u64,
+    retry_at: Option<u64>,
 }
 impl Player {
     pub fn open(&mut self, db: &Store, call: Id) -> Result<()> {
         if self.call == Some(call) {
             return Ok(());
+        }
+        if self.save_pending() {
+            return Err(Error::Invalid("Waiting to save the previous playlist"));
         }
         let mut decks = std::array::from_fn(|_| Deck::default());
         for (i, deck) in decks.iter_mut().enumerate() {
@@ -133,9 +137,17 @@ impl Player {
             deck.cancel(controls, true)
         }
         self.actions.clear();
-        let status = self.save(db);
+        if let Err(error) = self.save(db) {
+            // The old decks are silent and detached from all actions.
+            // Keep the data bound to their original call for a retry.
+            self.retry_at = Some(0);
+            return Err(error);
+        }
         self.call = None;
-        status
+        Ok(())
+    }
+    pub fn save_pending(&self) -> bool {
+        self.retry_at.is_some()
     }
     fn save(&mut self, db: &mut Store) -> Result<()> {
         if let Some(call) = self.call {
@@ -149,6 +161,7 @@ impl Player {
             deck.dirty = false
         }
         self.dirty = false;
+        self.retry_at = None;
         Ok(())
     }
     pub fn change(
@@ -202,6 +215,17 @@ impl Player {
     pub fn needs_device(&self) -> bool {
         self.decks.iter().any(Deck::audible)
     }
+    /// Recreate only running, device-clocked readers. A silent video,
+    /// a paused playlist and an already stopped slot keep their state.
+    /// The epoch change also invalidates unconfirmed frame grants.
+    pub fn reprime(&mut self, controls: &Gates, now: u64) {
+        for deck in self.decks.iter_mut().filter(|d| d.audible()) {
+            if deck.reprime(controls, now).is_err() {
+                deck.fail(controls, "Cannot reopen this file. Press Play to retry.")
+            }
+        }
+        self.actions.watch(self.decks[0].epoch);
+    }
     pub fn lost(&mut self, controls: &Gates) {
         for deck in self.decks.iter_mut().filter(|v| v.audible()) {
             deck.fail(controls, "Output changed. Press Play to resume.")
@@ -228,9 +252,16 @@ impl Player {
             }
         }
         self.actions.watch(self.decks[0].epoch);
-        if self.dirty || now.saturating_sub(self.saved) >= 5 * SECOND {
+        let due = self.retry_at.map_or_else(
+            || self.dirty || now.saturating_sub(self.saved) >= 5 * SECOND,
+            |at| now >= at,
+        );
+        if due {
             self.saved = now;
-            self.save(db)?;
+            if let Err(error) = self.save(db) {
+                self.retry_at = Some(now.saturating_add(SECOND));
+                return Err(error);
+            }
         }
         Ok(())
     }

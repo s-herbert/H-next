@@ -78,6 +78,10 @@ struct Voice {
     index: usize,
     frames: u64,
     at: u64,
+    // A new device may need to play a sentence twice. Keep the original
+    // alignment locked, and the last visible cue until new audio arrives.
+    locked_through: u64,
+    held_cue: Option<Cue>,
     cues: Vec<Word>,
     joined: Option<(u64, Vec<Word>)>,
     carry: Option<Cue>,
@@ -120,6 +124,8 @@ impl Voice {
             index: 0,
             frames: 0,
             at: 0,
+            locked_through: 0,
+            held_cue: None,
             cues: vec![],
             joined: None,
             carry: None,
@@ -246,6 +252,29 @@ fn reveal(
     })
 }
 impl Voice {
+    fn sentence_start(&self) -> u64 {
+        if self.held_cue.is_some() {
+            return self.at;
+        }
+        let text = &self.chunks[self.index].spoken;
+        // Use the recording's mapped words, including pronunciation
+        // substitutions. A finished sentence followed by a silent gap
+        // can continue in that gap without repeating the previous words.
+        for pair in self.cues.windows(2).rev() {
+            let (left, right) = (&pair[0], &pair[1]);
+            if left.end > self.at && right.start >= self.at {
+                continue;
+            }
+            if text[left.range.end..right.range.start].contains("\n\n")
+                || text[left.range.clone()]
+                    .trim_end_matches(['"', '\'', '”', '’', ')', '」', '』'])
+                    .ends_with(['.', '!', '?', '…', '。', '！', '？'])
+            {
+                return right.start.min(self.at);
+            }
+        }
+        0
+    }
     fn cue(&self) -> Option<Cue> {
         self.project(self.at)
     }
@@ -266,6 +295,11 @@ impl Voice {
         Some(self.frames + offset)
     }
     fn project(&self, frame: u64) -> Option<Cue> {
+        if frame <= self.at
+            && let Some(cue) = &self.held_cue
+        {
+            return Some(cue.clone());
+        }
         if frame > self.frames
             && let Some((frames, words)) = &self.joined
         {
@@ -516,6 +550,7 @@ pub struct Playback {
     silent_turn: Option<u64>,
     detecting: Option<(Id, Detector)>,
     probe_after: usize,
+    checkpoint_error: Option<Error>,
 }
 impl Playback {
     pub fn new(session: u64, voice: bool) -> Self {
@@ -530,6 +565,7 @@ impl Playback {
             silent_turn: None,
             detecting: None,
             probe_after: 0,
+            checkpoint_error: None,
         }
     }
     pub fn activate(&mut self, owner: u64) {
@@ -553,6 +589,14 @@ impl Playback {
     }
     pub fn active(&self, batch: Batch) -> bool {
         self.lane.active(batch)
+    }
+    /// Check the external deadline even while a failed save delays the
+    /// next lane tick. A local executor can still withdraw an unclaimed job.
+    pub fn can_claim(&self, action: Action, now: u64) -> bool {
+        self.lane.can_claim(action, now)
+    }
+    pub fn record_withdrawal(&mut self, db: &mut Store, action: Action) -> Result<()> {
+        self.lane.record_withdrawal(db, action)
     }
     pub fn idle(&self) -> bool {
         self.lane.idle()
@@ -663,12 +707,18 @@ impl Playback {
         &mut self,
         db: &mut Store,
         attempt: &Attempt,
-        response: Response,
+        mut response: impl std::borrow::BorrowMut<Response>,
         mode: Mode,
         now: u64,
     ) -> Result<Option<Batch>> {
         const IDLE: u64 = 900 * SECOND;
-        let batch = self.accept(db, attempt, response, mode, now.saturating_add(IDLE))?;
+        let batch = self.admit(
+            db,
+            attempt,
+            response.borrow_mut(),
+            mode,
+            now.saturating_add(IDLE),
+        )?;
         if let Some(batch) = batch {
             self.lane.watch_progress(batch, IDLE);
         }
@@ -678,7 +728,17 @@ impl Playback {
         &mut self,
         db: &mut Store,
         a: &Attempt,
-        r: Response,
+        mut r: Response,
+        mode: Mode,
+        deadline: u64,
+    ) -> Result<Option<Batch>> {
+        self.admit(db, a, &mut r, mode, deadline)
+    }
+    fn admit(
+        &mut self,
+        db: &mut Store,
+        a: &Attempt,
+        r: &mut Response,
         mode: Mode,
         deadline: u64,
     ) -> Result<Option<Batch>> {
@@ -686,7 +746,12 @@ impl Playback {
         if matches!(mode, Mode::Deferred { speech: false }) {
             self.silent_turn = Some(a.turn as u64);
         }
-        let batch = self.lane.accept(db, a, r, mode, deadline)?;
+        let failed = self
+            .line
+            .as_ref()
+            .filter(|l| l.provisional)
+            .and_then(|l| l.failure);
+        let batch = self.lane.admit(db, a, r, mode, deadline, failed)?;
         if self.provisional() {
             if let Some((clip, text)) = self
                 .lane
@@ -706,9 +771,6 @@ impl Playback {
                 line.text = text.into();
                 line.clip = clip;
                 line.provisional = false;
-                if let Some(why) = line.failure {
-                    self.lane.suppress_after(db, clip, why)?;
-                }
             } else {
                 self.line = None;
             }
@@ -716,14 +778,16 @@ impl Playback {
         Ok(batch)
     }
     pub fn pause(&mut self, db: &mut Store, now: u64, held: bool) -> Result<()> {
-        if held && !self.paused() {
-            self.tick(db, now)?;
-        }
-        self.lane.pause(db, held, now)?;
+        let advance = if held && !self.paused() {
+            self.tick(db, now)
+        } else {
+            Ok(())
+        };
+        let hold = self.lane.pause(db, held, now);
         if let Some(l) = &mut self.line {
             l.clock.hold(now);
         }
-        Ok(())
+        advance.and(hold)
     }
     pub fn mute(&mut self, mute: bool) {
         if mute != self.muted
@@ -757,7 +821,17 @@ impl Playback {
                 // The stable voiced prefix may exclude the unfinished paragraph.
                 l.text = crate::speech::sanitize(detector.buffered());
             }
-            l.clock = CaptionClock::resume(&l.text, l.progress.displayed.len(), voice.cue(), now);
+            // During a repeated sentence the transcript can be ahead
+            // of the active word. Keep that prefix and resume the silent
+            // clock at the word that was actually being repeated.
+            let prior = voice.cue();
+            let mut displayed = l.progress.displayed.len();
+            if voice.at < voice.locked_through
+                && let Some(cue) = &prior
+            {
+                displayed = displayed.min(cue.at + cue.text[cue.accent_from..].len());
+            }
+            l.clock = CaptionClock::resume(&l.text, displayed, prior, now);
         }
     }
     /// Change defaults only when the current call has drained. Autoplay
@@ -943,7 +1017,8 @@ impl Playback {
         self.prune();
         if self.paused() {
             // A terminal may just have adopted a newer streaming prefix.
-            return self.checkpoint(db, now);
+            self.checkpoint(db, now);
+            return Ok(());
         }
         if self.line.is_none()
             && let Some((clip, text)) = self.lane.speech()
@@ -1013,9 +1088,15 @@ impl Playback {
         }) {
             self.complete(db, now)?;
         }
-        self.checkpoint(db, now)
+        self.checkpoint(db, now);
+        Ok(())
     }
-    fn checkpoint(&mut self, db: &mut Store, now: u64) -> Result<()> {
+    /// Only a periodic prefix save can fail softly. Final presentation
+    /// and action journals remain mandatory before releasing a dependency.
+    pub fn take_warning(&mut self) -> Option<Error> {
+        self.checkpoint_error.take()
+    }
+    fn checkpoint(&mut self, db: &mut Store, now: u64) {
         if let Some(l) = &mut self.line
             && !l.provisional
             && !l.progress.displayed.is_empty()
@@ -1023,10 +1104,17 @@ impl Playback {
                 n != l.progress.displayed.len() && now.saturating_sub(at) >= SECOND / 2
             })
         {
-            self.lane.checkpoint(db, l.clip, &l.progress)?;
-            l.saved = Some((now, l.progress.displayed.len()));
+            let saved = match self.lane.checkpoint(db, l.clip, &l.progress) {
+                Ok(()) => l.progress.displayed.len(),
+                Err(error) => {
+                    self.checkpoint_error = Some(error);
+                    // Retry the latest prefix after the regular interval,
+                    // even when the user paused on the same word.
+                    l.saved.map_or(0, |(_, len)| len)
+                }
+            };
+            l.saved = Some((now, saved));
         }
-        Ok(())
     }
     fn complete(&mut self, db: &mut Store, now: u64) -> Result<()> {
         let l = self.line.as_ref().unwrap();
@@ -1046,6 +1134,31 @@ impl Playback {
             clip: l.origin,
             index: v.index,
         })
+    }
+    /// The lane can reach the prefetched step before its predecessor's
+    /// presentation is saved. Keep preparation alive until tick can release
+    /// this exact clip, including if delivery is paused during the retry.
+    pub fn awaiting_adjacent_speech(&self) -> bool {
+        self.adjacent
+            .as_ref()
+            .is_some_and(|(clip, _)| self.lane.current() == Some(*clip))
+    }
+    /// Re-prime only the interrupted recording. Keep the lane, previous
+    /// receipts, displayed prefix and all authorized synthesis unchanged.
+    /// The replacement device starts at the returned source frame.
+    pub fn restart_sentence(&mut self, piece: Piece) -> Option<u64> {
+        if self.piece() != Some(piece) {
+            return None;
+        }
+        let v = self.line.as_mut()?.voice.as_mut()?;
+        let from = v.sentence_start();
+        v.held_cue = v.cue();
+        v.locked_through = v.locked_through.max(v.at);
+        v.joined = None;
+        v.phrase = None;
+        v.at = from;
+        v.unmuted_from = from;
+        Some(from)
     }
     pub fn contiguous(&self, piece: Piece) -> bool {
         self.line
@@ -1145,12 +1258,10 @@ impl Playback {
             l.failure = Some(why);
             return Ok(true);
         }
-        if let Some(l) = &self.line {
-            self.lane.checkpoint(db, l.clip, &l.progress)?;
-        }
-        let omitted = self.lane.omit(db, self.line.as_ref().unwrap().clip, why)?;
+        let line = self.line.as_ref().unwrap();
+        let omitted = self.lane.fail_speech(db, line.clip, why, &line.progress);
         self.prune();
-        Ok(omitted)
+        omitted
     }
     pub fn prepare(&mut self, piece: Piece, audio: &Recording) -> Result<bool> {
         if self.voice_job(0).map(|j| j.0) != Some(piece) {
@@ -1230,8 +1341,9 @@ impl Playback {
             return Err(Error::Invalid("invalid speech stream length"));
         }
         Self::validate_mapping(&v.chunks[v.index].spoken, &cues)?;
-        if v.at > 0 {
-            let entered = v.cues.partition_point(|w| w.start < v.at);
+        let locked = v.at.max(v.locked_through);
+        if locked > 0 {
+            let entered = v.cues.partition_point(|w| w.start < locked);
             let last = v.cues[..entered].last().map_or(0, |w| w.range.end);
             let next = cues.partition_point(|w| w.range.start < last);
             cues.splice(..next, v.cues[..entered].iter().cloned());
@@ -1324,14 +1436,21 @@ impl Playback {
                     .push_str(&l.text[progress.displayed.len()..range.end]);
             }
             if w.end > v.at && !w.estimated && audible(w.start, w.end.min(frame)) {
+                // A repeated sentence can fill in a previously muted
+                // word, but cannot duplicate or downgrade a full word.
+                let i = progress.voiced.partition_point(|r| r.start < range.start);
+                if progress.voiced.get(i) == Some(&range) {
+                    continue;
+                }
                 if w.end <= frame {
-                    progress.voiced.push(range);
+                    progress.voiced.insert(i, range);
                 } else {
                     progress.partial_word = Some(chunk.spoken[w.range.clone()].to_owned());
                 }
             }
         }
         v.at = frame;
+        v.held_cue = None;
         self.lane.progressed(l.clip);
         v.locate_phrase();
         if frame == v.frames && v.sealed {
@@ -1346,17 +1465,25 @@ impl Playback {
             (v.frames, v.cues) = v.joined.take().unwrap_or_default();
             v.phrase = None;
             v.at = 0;
+            v.locked_through = 0;
             v.unmuted_from = 0;
             if v.index == v.chunks.len() && !l.provisional {
                 self.complete(db, now)?;
             }
         }
-        self.checkpoint(db, now)?;
+        self.checkpoint(db, now);
         Ok(true)
     }
     pub fn dispatch(&mut self, db: &mut Store, now: u64) -> Result<Option<Action>> {
+        Ok(self.dispatch_command(db, now)?.map(|c| c.action))
+    }
+    pub fn dispatch_command(
+        &mut self,
+        db: &mut Store,
+        now: u64,
+    ) -> Result<Option<crate::store::Dispatch>> {
         self.tick(db, now)?;
-        self.lane.dispatch(db, now)
+        self.lane.dispatch_command(db, now)
     }
     pub fn observe(
         &mut self,
@@ -1368,25 +1495,41 @@ impl Playback {
     ) -> Result<bool> {
         self.lane.observe(db, now, a, success, result)
     }
+    fn interruption(&self, turn: Id, streamed: impl Into<Progress>) -> Progress {
+        self.line
+            .as_ref()
+            .filter(|l| l.clip.batch.turn == turn as u64)
+            .map(|l| l.progress.clone())
+            .unwrap_or_else(|| streamed.into())
+    }
+    /// Retire a live turn in memory before asking storage to acknowledge
+    /// Stop. No duplicate actions, even if that write never succeeds.
+    pub fn end_turn(
+        &mut self,
+        attempt: Attempt,
+        stream: Stream,
+        shown: impl Into<Progress>,
+        withdrawn: Option<Action>,
+    ) -> crate::store::PendingStop {
+        let progress = self.interruption(attempt.turn, shown);
+        let cut = self
+            .lane
+            .detach(attempt, stream, self.current(), progress, withdrawn);
+        self.discard_preview();
+        self.prune();
+        cut
+    }
     pub fn cut(
         &mut self,
         db: &mut Store,
         a: &Attempt,
         s: &Stream,
-        streamed: &str,
+        streamed: impl Into<Progress>,
         steer: Option<&DraftInput>,
     ) -> Result<Option<Attempt>> {
-        let progress = self
-            .line
-            .as_ref()
-            .filter(|l| l.clip.batch.turn == a.turn as u64)
-            .map(|l| l.progress.clone())
-            .unwrap_or_else(|| Progress {
-                displayed: streamed.into(),
-                ..Default::default()
-            });
+        let progress = self.interruption(a.turn, streamed);
         self.detecting = None;
-        let next = self.lane.cut(db, a, s, progress, steer)?;
+        let next = self.lane.cut(db, a, s, self.current(), progress, steer)?;
         self.discard_preview();
         self.prune();
         Ok(next)
@@ -1396,6 +1539,111 @@ impl Playback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn timed_words(text: &str) -> Vec<Word> {
+        crate::captions::tokens(text)
+            .into_iter()
+            .enumerate()
+            .map(|(i, range)| Word {
+                range,
+                start: i as u64 * 100,
+                end: i as u64 * 100 + 90,
+                estimated: false,
+                onsets: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sentence_recovery_respects_quotes_directions_paragraphs_and_cjk() {
+        for (text, at, start) in [
+            ("First words. Still speaking.", 175, 0),
+            ("First words. Still speaking.", 195, 195),
+            ("First words. Still speaking.", 355, 200),
+            ("Are you ready?” [quietly] Let’s begin.", 450, 300),
+            ("Take [very. softly] a breath.", 220, 0),
+            ("One more\n\nStart here", 350, 200),
+            ("海。風が吹く。", 450, 200),
+        ] {
+            let mut v = Voice::new(text);
+            v.cues = timed_words(text);
+            v.at = at;
+            assert_eq!(v.sentence_start(), start, "{text}");
+        }
+    }
+
+    #[test]
+    fn retry_holds_the_last_cue_and_keeps_entered_timings_across_late_packets() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::create(&dir.path().join("retry"))?;
+        let mut p = Playback::new(1, true);
+        let text = "First. Hold this thought now.";
+        p.lane.audition(&mut db, text.into())?;
+        p.tick(&mut db, 1)?;
+        let piece = p.piece().unwrap();
+        let mut words = timed_words(text);
+        assert!(p.extend(piece, 460, words.clone(), false)?);
+        assert!(p.presented(&mut db, piece, 350, 2, |a, _| a != 100)?);
+        let prior = p.cue().unwrap();
+        assert_eq!(&prior.text[prior.accent_from..], "thought");
+        let shown = p.progress().unwrap().clone();
+        assert_eq!(shown.voiced, [0..6, 12..16]);
+        assert_eq!(shown.partial_word.as_deref(), Some("thought"));
+        p.pause(&mut db, 3, true)?;
+        assert_eq!(p.restart_sentence(Piece { index: 1, ..piece }), None);
+        assert_eq!(p.restart_sentence(piece), Some(100));
+        assert_eq!(p.restart_sentence(piece), Some(100));
+        assert_eq!(p.cue(), Some(prior.clone()));
+        assert_eq!(p.progress(), Some(&shown));
+        assert!(!p.position(&mut db, piece, 350, 4)?);
+        p.pause(&mut db, 5, false)?;
+        words[1].start = 130;
+        words[2].start = 220;
+        assert!(p.extend(piece, 500, words, true)?);
+        assert_eq!(p.cue(), Some(prior));
+        assert!(p.position(&mut db, piece, 110, 6)?);
+        assert_eq!(p.cue().unwrap().source, Some((100, 190)));
+        assert_eq!(p.progress().unwrap().displayed, shown.displayed);
+        assert!(p.position(&mut db, piece, 210, 7)?);
+        let progress = p.progress().unwrap();
+        assert_eq!(progress.voiced, [0..6, 7..11, 12..16]);
+        assert_eq!(progress.partial_word, None);
+        p.mute(true);
+        assert!(p.position(&mut db, piece, 410, 8)?);
+        assert_eq!(p.progress().unwrap().voiced, [0..6, 7..11, 12..16]);
+        assert!(p.position(&mut db, piece, 500, 9)?);
+        assert!(p.idle());
+        assert_eq!(p.restart_sentence(piece), None);
+        Ok(())
+    }
+
+    #[test]
+    fn stopping_voice_during_a_repeat_keeps_the_caption_behind_the_transcript() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::create(&dir.path().join("handoff"))?;
+        let mut p = Playback::new(1, true);
+        let text = "Done. Still here now.";
+        p.lane.audition(&mut db, text.into())?;
+        p.tick(&mut db, 1)?;
+        let piece = p.piece().unwrap();
+        assert!(p.extend(piece, 400, timed_words(text), true)?);
+        assert!(p.position(&mut db, piece, 340, 2)?);
+        assert_eq!(p.restart_sentence(piece), Some(100));
+        assert!(p.position(&mut db, piece, 110, 3)?);
+        let repeated = p.cue().unwrap();
+        assert_eq!(repeated.at, 6);
+        p.stop_tts(0, 4);
+        let silent = p.cue().unwrap();
+        assert_eq!(silent.at, repeated.at);
+        assert!((silent.fraction - repeated.fraction).abs() < 0.001);
+        p.tick(&mut db, SECOND / 5)?;
+        assert_eq!(p.progress().unwrap().displayed, text);
+        assert!(p.piece().is_none());
+        p.tick(&mut db, 2 * SECOND)?;
+        assert!(p.idle());
+        Ok(())
+    }
+
     #[test]
     fn synthetic_stream_keeps_one_cue_per_word_and_waits_at_starvation() {
         let mut clock = CaptionClock::default();

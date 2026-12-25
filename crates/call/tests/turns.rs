@@ -903,7 +903,7 @@ fn pins_updates_detach_and_route_variants_preserve_original_swipes() -> Result<(
         local_only: true,
     });
     instruction.options.character = true;
-    let old = db.publish_prompt(instruction)?;
+    let old = db.publish_prompt(&mut one, 1)?;
     let mut two = one.clone();
     two.move_block(1, None, 1)?;
     let first_pin = db.revise(second, &two)?;
@@ -924,11 +924,11 @@ fn pins_updates_detach_and_route_variants_preserve_original_swipes() -> Result<(
         text: "new".into(),
     };
     assert!(db.revise(first, &one).is_err());
-    let latest = db.publish_prompt(&mut one.blocks[0])?;
+    let latest = db.publish_prompt(&mut one, 1)?;
     db.revise(first, &one)?;
     assert_eq!(db.available_updates(&two)?, [(1, latest)]);
     assert!(db.available_updates(&detached)?.is_empty());
-    assert!(db.publish_prompt(&mut two.blocks[1]).is_err());
+    assert!(db.publish_prompt(&mut two, 1).is_err());
     let updated = db.adopt_updates(&two, Some(1))?;
     assert_eq!(updated, db.adopt_updates(&two, None)?);
     assert_eq!(updated.blocks[1].options.pin, Some(latest));
@@ -991,6 +991,68 @@ fn pins_updates_detach_and_route_variants_preserve_original_swipes() -> Result<(
 }
 
 #[test]
+fn shared_updates_keep_the_donors_local_rule_on_defaults_and_variants() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("shared");
+    let mut db = Store::create(&path)?;
+    let mut donor = doc("public", false);
+    donor.blocks[0].options.variants.push(Variant {
+        provider: "hosted".into(),
+        model: "B".into(),
+        text: "public variant".into(),
+        local_only: false,
+    });
+    let old = db.publish_prompt(&mut donor, 1)?;
+    let recipient = donor.clone();
+    let call = db.new_call("call")?;
+    let preset = db.new_preset("recipient")?;
+    let hosted = plan(db.revise(preset, &recipient)?, false);
+    db.bind(call, &hosted)?;
+
+    donor.local_only = true;
+    donor.blocks[0].kind = block(1, "private").kind;
+    donor.blocks[0].options.variants[0].text = "private variant".into();
+    let latest = db.publish_prompt(&mut donor, 1)?;
+    let source = db.new_preset("donor")?;
+    db.revise(source, &donor)?;
+    drop(db);
+
+    let mut db = Store::reopen(&path)?;
+    let shared = db.pinned(latest)?;
+    assert!(shared.options.local_only);
+    assert!(shared.options.variants[0].local_only);
+    assert_eq!(shared.options.variants[0].text, "private variant");
+    assert!(!db.pinned(old)?.options.variants[0].local_only);
+    let mut adopted = db.adopt_updates(&recipient, None)?;
+    assert_eq!(adopted, db.adopt_updates(&recipient, Some(1))?);
+    assert!(!adopted.local_only);
+    assert_eq!(adopted.blocks[0].options, shared.options);
+    // The exact hosted target and a fallback must both be blocked. Failed
+    // one-click adoption preserves the original revision and live binding.
+    assert!(matches!(
+        db.revise_and_bind(call, preset, &adopted, &hosted),
+        Err(Error::Invalid(s)) if s.contains("local-only")
+    ));
+    let mut fallback = hosted.route.clone();
+    fallback.model = "other".into();
+    assert!(adopted.for_route(&fallback).is_err());
+    assert_eq!(db.revisions(preset)?, [hosted.revision]);
+    let bound = db.setup(call)?.unwrap().plan;
+    assert_eq!(bound.revision, hosted.revision);
+    assert_eq!(bound.route, hosted.route);
+    let local = plan(hosted.revision, true);
+    db.revise_and_bind(call, preset, &adopted, &local)?;
+    adopted.blocks[0].name = "Republished".into();
+    let next = db.publish_prompt(&mut adopted, 1)?;
+    let mut linked = doc("", false);
+    linked.blocks[0] = db.pinned(next)?;
+    assert!(linked.for_route(&hosted.route).is_err());
+    assert!(linked.for_route(&fallback).is_err());
+    assert!(linked.for_route(&local.route).is_ok());
+    Ok(())
+}
+
+#[test]
 fn context_status_and_xml_are_resolved_without_mutating_history() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut db = Store::create(&dir.path().join("prompt"))?;
@@ -1039,6 +1101,73 @@ fn context_status_and_xml_are_resolved_without_mutating_history() -> Result<()> 
     assert_eq!(request.len(), 5);
     doc.blocks[0].options.xml = "invalid tag".into();
     assert!(db.revise(p, &doc).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_full_history_window_still_requires_sidequest_entry_review() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut db = Store::create(&dir.path().join("review"))?;
+    let main = db.new_call("main")?;
+    let mut prompts = doc("guide", true);
+    prompts.blocks[1].options.limit = 1;
+    let preset = db.new_preset("setup")?;
+    let setup = plan(db.revise(preset, &prompts)?, true);
+    db.bind(main, &setup)?;
+    let anchor = db.append(
+        main,
+        Line {
+            role: Role::Assistant,
+            ..user("launch")
+        },
+    )?;
+    let child = db.launch(anchor, "trip")?;
+    let draft = DraftInput {
+        text: "hello".into(),
+        ..Default::default()
+    };
+    db.save_composer(child, &draft.text)?;
+    let live = Observations::default();
+    let preview = |db: &Store| {
+        db.preview_including(
+            child,
+            None,
+            &prompts,
+            &live,
+            Some((draft.text.clone(), 0, 1)),
+        )
+    };
+    assert!(matches!(preview(&db), Err(Error::Invalid(s)) if s.contains("entry summary")));
+    let result = db.accept_turn(
+        child,
+        AcceptedInput::Composer(&draft),
+        &live,
+        1,
+        Offered::default(),
+        |_| -> Result<()> { panic!("unreviewed entry reached provider encoding") },
+    );
+    assert!(matches!(result, Err(Error::Invalid(s)) if s.contains("entry summary")));
+    assert_eq!(db.selected(child)?, None);
+    assert_eq!(db.call_state(child)?.draft, draft.text);
+
+    db.inherit(child, Inheritance::Full)?;
+    let full = preview(&db)?;
+    assert_eq!(full.len(), 2);
+    assert_eq!(full[1].text, draft.text);
+    db.inherit(child, Inheritance::Summary)?;
+    db.save_entry(child, "reviewed")?;
+    assert_eq!(preview(&db)?, full);
+    let (attempt, ()) = db.accept_turn(
+        child,
+        AcceptedInput::Composer(&draft),
+        &live,
+        1,
+        Offered::default(),
+        |_| Ok(()),
+    )?;
+    let sent = attempt.outbound(&setup.route)?;
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1].text, draft.text);
     Ok(())
 }
 
@@ -1898,5 +2027,90 @@ fn send_and_edit_measure_idle_at_the_pending_input_on_the_actual_branch() -> Res
     assert_eq!(edited.text, "idle=2 minutes");
     assert_eq!(edit.outbound(&original.route)?[0].text, "waited 2 minutes");
     assert_eq!(db.message(user_id)?.text, "idle=a minute");
+    Ok(())
+}
+
+#[test]
+fn steering_plain_speech_preserves_signed_order_but_never_sends_the_unseen_suffix() -> Result<()> {
+    for protocol in ["anthropic", "gemini"] {
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::create(&dir.path().join("steer.sqlite"))?;
+        let call = db.new_call("fixture")?;
+        let key = db.new_preset("test")?;
+        let mut binding = plan(db.revise(key, &doc("you", false))?, false);
+        binding.route.protocol = protocol.into();
+        db.bind(call, &binding)?;
+        db.append(call, user("start"))?;
+        let mut a = db.begin_with_tools(
+            call,
+            Source::Selected,
+            &Observations::default(),
+            1,
+            [("start".into(), 7)].into(),
+        )?;
+        let mut delivery = Delivery::new(11);
+        delivery.activate(7);
+        let mut response = match protocol {
+            "anthropic" => Stream::anthropic_json(json!({
+                "type":"message", "id":"m", "role":"assistant", "stop_reason":"tool_use",
+                "content":[
+                    {"type":"thinking","thinking":"test thought","signature":"fixture-signature"},
+                    {"type":"text","text":"One "},
+                    {"type":"text","text":"🌒. Hidden suffix."},
+                    {"type":"tool_use","name":"start","input":{},"id":"a"},
+                    {"type":"text","text":"Another hidden line."}
+                ]
+            }).to_string().as_bytes(), |name,_|name=="start"),
+            _ => Stream::gemini_json(json!({"candidates":[{"index":0,"finishReason":"STOP",
+                "content":{"role":"model","parts":[
+                    {"thought":true,"text":"test thought"},
+                    {"text":"One "},
+                    {"text":"🌒. Hidden suffix."},
+                    {"functionCall":{"name":"start","args":{}}, "thoughtSignature":"fixture-signature"},
+                    {"text":"Another hidden line.", "thoughtSignature":"last-signature"}
+                ]}}]}).to_string().as_bytes(), |name,_|name=="start"),
+        };
+        assert_eq!(response.terminal(), Terminal::Calls);
+        a.remember(&mut response);
+        delivery.accept(&mut db, &a, response, Mode::Deferred { speech: true }, 1000)?;
+        delivery.tick(&mut db, 1)?;
+        let b = delivery
+            .cut(
+                &mut db,
+                &a,
+                &Stream::default(),
+                delivery.current(),
+                Progress {
+                    displayed: "One 🌒.".into(),
+                    ..Default::default()
+                },
+                Some(&DraftInput {
+                    text: "hold on".into(),
+                    files: vec![],
+                }),
+            )?
+            .unwrap();
+        let wire = match protocol {
+            "anthropic" => b.anthropic_input(b.route())?,
+            _ => b.gemini_input(b.route())?,
+        }
+        .to_string();
+        for keep in [
+            "One ",
+            "🌒.",
+            "cancelled",
+            "hold on",
+            "fixture-signature",
+            "test thought",
+        ] {
+            assert!(wire.contains(keep), "{protocol} missing {keep}");
+        }
+        assert!(!wire.contains("Hidden") && !wire.contains("hidden"));
+        if protocol == "gemini" {
+            assert!(wire.contains("last-signature"));
+        }
+        assert_eq!(db.message(a.reply)?.text, "One 🌒.");
+        assert_eq!(db.effects(a.reply)?[0].state, "cancelled");
+    }
     Ok(())
 }

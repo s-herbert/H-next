@@ -314,6 +314,39 @@ impl Providers {
     }
 }
 
+// reqwest and its sources may include a destination, headers or provider
+// text. Only emit fixed categories and numeric IO codes in the test harness.
+#[cfg(test)]
+fn http_diagnostic(error: &reqwest::Error, received: Option<usize>) -> String {
+    use std::error::Error;
+    let stage = match received {
+        Some(n) => format!("response body after {n} bytes"),
+        None => "send or response headers".to_owned(),
+    };
+    let kind = if error.is_timeout() {
+        "timeout"
+    } else if error.is_connect() {
+        "connect"
+    } else if error.is_decode() {
+        "decode"
+    } else if error.is_body() {
+        "body"
+    } else if error.is_builder() {
+        "builder"
+    } else {
+        "request"
+    };
+    let mut source = error.source();
+    let mut io = None;
+    while let Some(cause) = source {
+        if let Some(inner) = cause.downcast_ref::<std::io::Error>() {
+            io = Some((inner.kind(), inner.raw_os_error()));
+        }
+        source = cause.source();
+    }
+    format!("Provider HTTP {stage} failed ({kind}, IO {io:?})")
+}
+
 async fn request(
     client: &reqwest::Client,
     tx: &mpsc::Sender<Packet>,
@@ -334,7 +367,11 @@ async fn request(
         .headers(headers)
         .json(&body)
         .send()
-        .await?;
+        .await
+        .inspect_err(|_error| {
+            #[cfg(test)]
+            eprintln!("{}", http_diagnostic(_error, None));
+        })?;
     if !reply.status().is_success() {
         let status = reply.status().as_u16();
         let receipt = tokio::time::timeout(Duration::from_secs(1), async {
@@ -366,9 +403,14 @@ async fn request(
         });
     let mut data = vec![];
     let mut bytes = 0usize;
-    while let Some(chunk) = reply.chunk().await? {
+    while let Some(chunk) = reply.chunk().await.inspect_err(|_error| {
+        #[cfg(test)]
+        eprintln!("{}", http_diagnostic(_error, Some(bytes)));
+    })? {
         bytes = bytes.saturating_add(chunk.len());
         if bytes > 16 * 1024 * 1024 {
+            #[cfg(test)]
+            eprintln!("Provider HTTP response exceeded 16 MiB");
             let _ = tx.send(Packet::Failed).await;
             return Ok(());
         }
@@ -586,6 +628,30 @@ async fn websocket(
         }
     }
     Err(())
+}
+
+#[cfg(test)]
+#[test]
+fn http_diagnostics_omit_request_details() -> Result<()> {
+    let providers = Providers::new()?;
+    let url = reqwest::Url::parse("http://127.0.0.1/fixture-private?key=fixture-key").unwrap();
+    // Build locally. The invalid header prevents any request.
+    let error = providers
+        .client
+        .post(url.clone())
+        .header("x-fixture", "fixture-header\nbad")
+        .body("fixture-body")
+        .build()
+        .unwrap_err()
+        .with_url(url);
+    let send = http_diagnostic(&error, None);
+    let read = http_diagnostic(&error, Some(53));
+    assert!(send.contains("builder"));
+    assert!(read.contains("response body after 53 bytes"));
+    for line in [send, read] {
+        assert!(!line.contains("127.0.0.1") && !line.contains("fixture"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

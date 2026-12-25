@@ -252,6 +252,36 @@ fn stats(values: &mut [u64], what: &str) {
         micros(100)
     );
 }
+/// Keep only the two draws around the first frame of each word. Aggregate
+/// GPU and callback maxima alone cannot explain which work delayed a cue.
+#[derive(Clone, Copy, Default)]
+struct Draw {
+    target: u64,
+    presented: u64,
+    prepare: u64,
+    widgets: u64,
+    submit: u64,
+    wait: u64,
+    cycles: Option<u64>,
+}
+impl Draw {
+    fn report(self, label: &str, reference: u64) {
+        let offset = |at: u64| (at as i64 - reference as i64) / 1000;
+        let cycles = self
+            .cycles
+            .map_or_else(String::new, |c| format!(", thread cycles {c}"));
+        eprintln!(
+            "{label} (µs) · target {:+}, presentation {:+}, prepare {}, widgets {}, submit {}, wait after submit {}{cycles}",
+            offset(self.target),
+            offset(self.presented),
+            self.prepare / 1000,
+            self.widgets / 1000,
+            self.submit / 1000,
+            self.wait / 1000
+        );
+    }
+}
+
 #[test]
 #[ignore = "offscreen Windows timing with a fake device"]
 fn sustained_caption_presentation() -> Result<()> {
@@ -270,7 +300,9 @@ fn sustained_caption_presentation() -> Result<()> {
     let mut screen = Display::new(width, height);
     let (mut app, words, mut fake) = call()?;
 
-    let mut displayed = Starts::new();
+    let mut displayed = BTreeMap::new();
+    let mut previous = Draw::default();
+    let mut slowest = (0, Draw::default());
     let mut accents = Starts::new();
     let mut last_seen = BTreeMap::new();
     let mut frames = vec![];
@@ -319,13 +351,30 @@ fn sustained_caption_presentation() -> Result<()> {
             app.refresh_stage();
             #[cfg(feature = "media")]
             movie.sample(&mut app, start);
-            frames.push(screen.paint(&app).as_nanos() as u64);
+            let prepare = now.elapsed().as_nanos() as u64;
+            let before = cycles();
+            let (widgets, submit, elapsed) = screen.paint_timed(&app);
+            let charged = cycles().zip(before).and_then(|(b, a)| b.checked_sub(a));
+            let elapsed = elapsed.as_nanos() as u64;
+            frames.push(elapsed);
             #[cfg(feature = "media")]
             app.submitted();
+            let present = origin + start.elapsed().as_nanos() as u64 + PERIOD_NS / 2;
+            let draw = Draw {
+                target: sampled,
+                presented: present,
+                prepare,
+                widgets,
+                submit: submit - widgets,
+                wait: elapsed - submit,
+                cycles: charged,
+            };
+            if elapsed > slowest.0 {
+                slowest = (elapsed, draw);
+            }
             if let Some(cue) = app.state.cue.as_ref() {
                 let key = (app.state.voice_epoch, words.binary_search(&cue.at).unwrap());
-                let present = origin + start.elapsed().as_nanos() as u64 + PERIOD_NS / 2;
-                displayed.entry(key).or_insert(present);
+                displayed.entry(key).or_insert((previous, draw));
                 last_seen.insert(key, (sampled, cue.fraction));
                 let onset = cue
                     .onsets
@@ -336,6 +385,7 @@ fn sustained_caption_presentation() -> Result<()> {
                     accents.entry(key).or_insert(present);
                 }
             }
+            previous = draw;
             if stall.is_none() && start.elapsed() > run / 2 {
                 // Freeze immediately AFTER a sample. Previously this sleep
                 // took the place of an already-due draw, so an onset in
@@ -385,11 +435,13 @@ fn sustained_caption_presentation() -> Result<()> {
     }
     let mut first = vec![];
     let mut last = vec![];
-    for (key, shown) in &displayed {
+    let mut worst_draw = None;
+    let mut max_error = 0;
+    for (key, &(prior, draw)) in &displayed {
         let Some(&target) = data.audio.get(key) else {
             panic!("visible word without matching audio stamp: {key:?}")
         };
-        let e = *shown as i64 - target as i64;
+        let e = draw.presented as i64 - target as i64;
         if target < origin + 60 * SECOND {
             first.push(e)
         }
@@ -397,6 +449,10 @@ fn sustained_caption_presentation() -> Result<()> {
             last.push(e)
         }
         if !stall.contains(&target) && target < tail {
+            if e.unsigned_abs() > max_error {
+                max_error = e.unsigned_abs();
+                worst_draw = Some((*key, target, prior, draw));
+            }
             steady.push(e.unsigned_abs());
             if key.1 == CUT {
                 joins.push(e.unsigned_abs());
@@ -432,6 +488,31 @@ fn sustained_caption_presentation() -> Result<()> {
         "Usable cached PCM to estimated first output (incl. 25 ms device)",
     );
     stats(&mut steady, "Absolute cue error outside hold and end");
+    slowest.1.report("Slowest draw vs test start", origin);
+    if let Some((key, time, prior, draw)) = worst_draw {
+        eprintln!(
+            "Largest ordinary cue error · {key:?} at {} µs",
+            (time - origin) / 1000
+        );
+        if prior.presented != 0 {
+            prior.report("Previous draw vs cue", time);
+        }
+        draw.report("First visible draw vs cue", time);
+        // The fake device schedules one 10 ms block at a time. Report
+        // the actual wakeup and processing cost for the relevant block.
+        let block = time.saturating_sub(origin + DELAY) / 10_000_000;
+        if let Some((&wake, &cost)) = data
+            .wake
+            .get(block as usize)
+            .zip(data.callback.get(block as usize))
+        {
+            eprintln!(
+                "Onset callback · late {} µs, elapsed {} µs",
+                wake / 1000,
+                cost / 1000
+            );
+        }
+    }
     stats(
         &mut joins,
         "First cue of a joined recording outside hold and end",
