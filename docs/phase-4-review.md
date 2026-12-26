@@ -1,6 +1,6 @@
 # Phase 4 code review
 
-Findings from reviewing the Rust code at `3a6af9f` on 2026-12-24, checked against the [architecture](architecture.md), [roadmap](roadmap.md), [discovery](behavioral-discovery.md) and [parity audit](core-parity-audit.md). Work those documents already track is left out, including hardware and live-service checks, UI waits on the call owner, and plugin work planned for Phase 5.
+Findings from reviewing the Rust code at `3a6af9f` on 2026-12-24, checked against the [architecture](architecture.md), [roadmap](roadmap.md), [discovery](behavioral-discovery.md) and [Core verification](core-verification.md). Work those documents already track is left out, including hardware and live-service checks, UI waits on the call owner, and plugin work planned for Phase 5.
 
 **Summary:** no architectural problems found. Two failure-handling gaps and missing audio fades are worth fixing before Phase 4 closes. The rest is small.
 
@@ -43,7 +43,7 @@ H-next keeps the ramps for starting, retuning and normally stopping tones. These
 | Pause everything, or hold one source | Cuts, then resumes at full level | Cuts, then resumes at full level |
 | Stop or interrupt | Normal stop fades. **Stop signal** and disabling the plugin cut | Cuts |
 
-The [audit](core-parity-audit.md) marks tone pause and fade as matched. Pause doesn't fade, so that row needs correcting.
+At the reviewed revision, the [B1 record](core-verification.md#delivery-and-the-stage) credited tone pause and fade. Pause cut the audio, so that row needed correcting.
 
 **Suggested change**
 

@@ -35,6 +35,8 @@ Caption timing is a core quality requirement. Keep the highlighted words aligned
 
 ## What to keep from H
 
+For the first usable Rust interface, follow the [UI pass brief](ui-pass.md).
+
 Use the original H as the visual and interaction reference. The current Rust screens demonstrate functionality. Their layout, labels and visual hierarchy are provisional.
 
 - **Preserve the stage.** Keep [one message pair](../../H/src/renderer/src/components/messages/MessageWindow.tsx) in focus, with H’s expressive [WebGL text, live captions, transitions and effects](../../H/src/renderer/src/components/canvas/CompositorCanvas.tsx). Carry that feel into the native renderer.

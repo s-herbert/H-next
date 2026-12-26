@@ -10,7 +10,7 @@ H-next is a presence engine for LLM roleplay grounded in everyday life. A charac
 | [Architecture](docs/architecture.md) | How will Rust, the media engine, desktop and plugins work together? What is decided or still open? |
 | [Roadmap](docs/roadmap.md)           | What comes next, what has evidence and what can wait?                                              |
 
-[Behavioral discovery](docs/behavioral-discovery.md) identifies what to preserve or improve in Rust. The [core parity audit](docs/core-parity-audit.md) verifies the result after implementation. The [evaluation plan](docs/evaluations.md) covers later model experiments.
+[Behavioral discovery](docs/behavioral-discovery.md) identifies what to preserve or improve in Rust. [Core verification](docs/core-verification.md) records how the integrated app meets H-next’s requirements and which checks remain open. The [evaluation plan](docs/evaluations.md) covers later model experiments.
 
 ## Windows desktop
 
