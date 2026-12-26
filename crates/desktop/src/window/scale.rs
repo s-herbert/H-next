@@ -63,6 +63,7 @@ impl Widgets {
             point.y *= growth;
         }
         self.wheel = 0.;
+        self.lateral = 0.;
     }
 }
 

@@ -6,7 +6,11 @@ use h_call::generation::{
     ChatProfile, Prices, Settings, Threshold,
     router::{Capabilities, ENDPOINT, Routing},
 };
-use iced_widget::{checkbox, column};
+mod services;
+#[cfg(test)]
+mod tests;
+mod view;
+pub use services::Service;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Field {
@@ -43,11 +47,21 @@ pub enum Control {
     PromptCache(bool),
     Safety(usize, Threshold),
     LoadCatalog,
-    Ollama,
+    Choose(Service),
+    SelectModel(String),
+    Advanced,
+    Manual,
+    ManageKey,
+    Use,
+    Saved,
     SingleSystem(bool),
     Profile(ChatProfile),
     Thinking(Option<bool>),
     Filter(String),
+    CatalogPage(usize),
+    Browse,
+    ReviewHosting(Id),
+    AllowHosting(Id),
     Pick(String),
     CopyRates(String),
     Upstreams(String),
@@ -62,6 +76,13 @@ pub enum Control {
 #[derive(Default)]
 pub(super) struct Panel {
     pub list: Vec<Connection>,
+    service: Option<Service>,
+    advanced: bool,
+    manual: bool,
+    manage_key: bool,
+    saved: bool,
+    // Only public destination details. Never put a credential in a selection.
+    recent: std::collections::HashMap<String, Route>,
     fields: [String; Field::Budget as usize + 1],
     protocol: &'static str,
     transport: Transport,
@@ -81,6 +102,9 @@ pub(super) struct Panel {
     lookup: Option<Lookup>,
     directory: Directory,
     query: String,
+    catalog_page: usize,
+    browsing: bool,
+    hosting: Option<Id>,
     upstreams: String,
     zdr: bool,
     capabilities: Option<Capabilities>,
@@ -98,6 +122,151 @@ fn parse<V: std::str::FromStr>(val: &str) -> Result<Option<V>> {
         .map_err(|_| Error::Invalid("Enter numbers or leave fields empty"))
 }
 impl Panel {
+    fn reset_form(&mut self) {
+        *self = Panel {
+            list: std::mem::take(&mut self.list),
+            recent: std::mem::take(&mut self.recent),
+            ..Default::default()
+        };
+    }
+    fn remember(&mut self, index: usize) -> Result<()> {
+        let route = self.get(index)?.route.clone();
+        self.recent.insert(route.provider.clone(), route);
+        Ok(())
+    }
+    pub(super) fn start(&mut self, route: &Route) {
+        self.reset_form();
+        if let Some(index) = self.list.iter().position(|v| v.route == *route) {
+            // The index was found in this list. Loading never applies a route.
+            let _ = self.edit(index);
+            let _ = self.remember(index);
+        }
+    }
+    pub(super) fn reveal(&mut self, section: &str) {
+        self.saved = section == "saved";
+        self.manage_key = section == "connection";
+        self.advanced = matches!(section, "generation" | "pricing" | "advanced");
+    }
+    pub(super) fn wide(&self) -> bool {
+        self.advanced || self.saved || self.service == Some(Service::Custom)
+    }
+    pub(super) fn short_label(route: &Route) -> String {
+        if matches!(route.provider.as_str(), "loopback" | "loopback-speak") {
+            return format!("Local  ·  {}", route.model);
+        }
+        let service = Service::recognize(route);
+        match service {
+            Service::Custom => format!(
+                "{}  ·  {}  ·  {}",
+                route.provider,
+                route.model,
+                route.endpoint.host_str().unwrap_or("")
+            ),
+            Service::OpenRouter | Service::Ollama | Service::Studio => format!(
+                "{}  ·  {}",
+                service.spec().label.split("  ").next().unwrap_or(""),
+                route.model
+            ),
+            _ => service.name(&route.model).to_owned(),
+        }
+    }
+    fn sync_gemini(&mut self) {
+        if self.service != Some(Service::Gemini) {
+            return;
+        }
+        let endpoint =
+            Service::Gemini.endpoint(&self.fields[Field::Model as usize], self.transport);
+        if endpoint != self.fields[Field::Destination as usize] {
+            self.key = Secret::default();
+            self.fields[Field::Destination as usize] = endpoint;
+        }
+    }
+    fn prepare(&mut self, service: Service, model: &str) {
+        use Field::*;
+        self.reset_form();
+        let spec = service.spec();
+        self.service = Some(service);
+        self.protocol = spec.protocol;
+        self.fields[Provider as usize] = spec.id.into();
+        self.fields[Model as usize] = model.into();
+        self.fields[Destination as usize] = service.endpoint(model, self.transport);
+        self.single_system = service == Service::Ollama;
+        self.chat = match service {
+            Service::Glm => ChatProfile::Glm,
+            Service::Kimi => ChatProfile::KimiPositional,
+            Service::DeepSeek => ChatProfile::DeepSeek,
+            Service::Ollama | Service::Studio => ChatProfile::Automatic,
+            _ => ChatProfile::Standard,
+        };
+        if service == Service::Claude {
+            self.fields[Tokens as usize] = "8192".into();
+            self.legacy = model.contains("-4-5");
+        }
+        if service == Service::Grok {
+            self.fields[Timeout as usize] = "360".into();
+        }
+    }
+    fn choose(&mut self, service: Service) -> Result<()> {
+        if self.service == Some(service) {
+            return Ok(());
+        }
+        let recent = self.recent.get(service.spec().id);
+        let previous = self
+            .list
+            .iter()
+            .rposition(|c| Service::recognize(&c.route) == service && Some(&c.route) == recent)
+            .or_else(|| {
+                self.list
+                    .iter()
+                    .rposition(|c| Service::recognize(&c.route) == service)
+            });
+        if service != Service::Custom
+            && let Some(i) = previous
+        {
+            self.reset_form();
+            self.edit(i)?;
+        } else {
+            self.prepare(service, "");
+        }
+        Ok(())
+    }
+    fn select_model(&mut self, model: &str) -> Result<()> {
+        let service = self
+            .service
+            .ok_or(Error::Invalid("Choose a provider first"))?;
+        let spec = service.spec();
+        let saved = self
+            .list
+            .iter()
+            .rposition(|c| c.route.model == model && Service::recognize(&c.route) == service);
+        if service == Service::Custom
+            || (saved.is_none() && !spec.models.iter().any(|&(id, _)| id == model))
+        {
+            return Err(Error::Invalid("Choose a model from this provider"));
+        }
+        if model == self.fields[Field::Model as usize] {
+            // Re-selecting the current row should not erase pending edits.
+            return Ok(());
+        }
+        // Selection never inherits another model's tuning, terms or prices.
+        // Gemini encodes its model in its URL, so even changing models there
+        // invalidates an unsubmitted key. Reuse only on an exact destination.
+        let address = self.fields[Field::Destination as usize].clone();
+        let key = std::mem::take(&mut self.key);
+        let directory = std::mem::take(&mut self.directory);
+        let advanced = self.advanced;
+        if let Some(index) = saved {
+            self.edit(index)?;
+        } else {
+            self.prepare(service, model);
+        }
+        self.directory = directory;
+        self.advanced = advanced;
+        if self.fields[Field::Destination as usize] == address {
+            self.key = key;
+        }
+        Ok(())
+    }
     fn form(&self) -> Result<Connection> {
         use Field::*;
         let value = |f: Field| self.fields[f as usize].trim();
@@ -211,6 +380,8 @@ impl Panel {
     }
     pub(super) fn poll(&mut self) {
         if let Some(dir) = self.lookup.as_mut().and_then(Lookup::poll) {
+            self.browsing = !dir.models.is_empty();
+            self.catalog_page = 0;
             self.directory = dir;
             self.lookup = None;
         }
@@ -225,13 +396,29 @@ impl Panel {
     fn pick(&mut self, id: &str) -> Result<()> {
         let model = self.listed(id)?;
         let cap = model.capabilities;
+        if self.service != Some(Service::Custom)
+            && self
+                .list
+                .iter()
+                .any(|c| c.route.model == id && Some(Service::recognize(&c.route)) == self.service)
+        {
+            // Revisit the saved settings, including routing limits. A
+            // catalog refresh is never permission to enable video.
+            self.select_model(id)?;
+            self.capabilities = cap;
+            self.video &= cap.is_none_or(|v| v.video);
+            self.browsing = false;
+            return Ok(());
+        }
         if self.fields[Field::Model as usize] != id {
             self.rates(None);
         }
         self.fields[Field::Model as usize] = id.to_owned();
         self.capabilities = cap;
         self.video = cap.is_some_and(|c| c.video);
-        self.query = id.to_owned();
+        self.browsing = false;
+        self.query.clear();
+        self.catalog_page = 0;
         Ok(())
     }
     fn local_catalog(&self) -> bool {
@@ -248,6 +435,10 @@ impl Panel {
     }
     pub fn clear(&mut self) {
         self.lookup = None;
+        self.manage_key = false;
+        self.hosting = None;
+        self.browsing = false;
+        self.catalog_page = 0;
         if self.protocol() != "openrouter" {
             self.directory = Directory::default();
             self.query.clear();
@@ -263,7 +454,14 @@ impl Panel {
     fn edit(&mut self, i: usize) -> Result<()> {
         let c = self.get(i)?.clone();
         let g = c.generation;
+        // An OpenRouter directory can survive closing its form, but it
+        // must never appear as the model list for another destination.
+        if c.route.protocol != self.protocol() {
+            self.directory = Directory::default();
+        }
         self.clear();
+        self.service = Some(Service::recognize(&c.route));
+        self.manual = false;
         self.protocol = match c.route.protocol.as_str() {
             "responses" => "responses",
             "anthropic" => "anthropic",
@@ -314,6 +512,9 @@ impl Scratch {
     pub(super) fn connection(&mut self, action: Control) -> Result<()> {
         use Control::*;
         let panel = &mut self.connections;
+        if !matches!(action, ReviewHosting(_) | AllowHosting(_) | Key(_)) {
+            panel.hosting = None;
+        }
         match action {
             Set(f, v) => {
                 if matches!(f, Field::Provider | Field::Destination) {
@@ -330,34 +531,47 @@ impl Scratch {
                     }
                 }
                 panel.fields[f as usize] = v;
+                if matches!(f, Field::Model) {
+                    panel.sync_gemini();
+                } else if matches!(f, Field::Destination | Field::Provider) {
+                    panel.service = Some(Service::Custom);
+                }
             }
             Key(key) => panel.key = key.0,
             Protocol(p) => {
                 panel.clear();
+                panel.service = Some(Service::Custom);
                 if panel.protocol() != p && (p == "openrouter" || panel.protocol() == "openrouter")
                 {
-                    *panel = Panel {
-                        list: std::mem::take(&mut panel.list),
-                        ..Default::default()
-                    };
+                    panel.reset_form();
                     if p == "openrouter" {
+                        panel.service = Some(Service::OpenRouter);
                         panel.fields[Field::Provider as usize] = p.into();
                         panel.fields[Field::Destination as usize] = ENDPOINT.into();
                     }
                 }
+                if p != "openrouter" {
+                    panel.service = Some(Service::Custom);
+                }
                 panel.protocol = p;
             }
-            Ollama => {
-                *panel = Panel {
-                    list: std::mem::take(&mut panel.list),
-                    protocol: "chat",
-                    single_system: true,
-                    ..Default::default()
-                };
-                panel.fields[Field::Provider as usize] = "ollama".into();
-                panel.fields[Field::Destination as usize] =
-                    "http://127.0.0.1:11434/v1/chat/completions".into();
+            Choose(service) => {
+                panel.choose(service)?;
+                self.active.status.clear();
             }
+            SelectModel(id) => {
+                panel.select_model(&id)?;
+                self.active.status.clear();
+            }
+            Advanced => panel.advanced = !panel.advanced,
+            Manual => panel.manual = !panel.manual,
+            ManageKey => {
+                panel.manage_key = !panel.manage_key;
+                if !panel.manage_key {
+                    panel.key = Secret::default();
+                }
+            }
+            Saved => panel.saved = !panel.saved,
             SingleSystem(combine) => panel.single_system = combine,
             Profile(chat) => {
                 panel.chat = chat;
@@ -377,9 +591,58 @@ impl Scratch {
                         ));
                     });
                     panel.directory = Directory::default();
+                    panel.query.clear();
+                    panel.browsing = false;
                 }
             }
-            Filter(v) => panel.query = v,
+            Filter(v) => {
+                panel.query = v;
+                panel.catalog_page = 0;
+            }
+            CatalogPage(page) => panel.catalog_page = page,
+            Browse => {
+                panel.browsing = !panel.browsing;
+                panel.query.clear();
+                panel.catalog_page = 0;
+            }
+            ReviewHosting(id) if panel.hosting == Some(id) => panel.hosting = None,
+            ReviewHosting(id) | AllowHosting(id) => {
+                // A privacy change is its own explicit preset revision.
+                // Do not publish an unrelated prompt draft along with it.
+                let confirm = matches!(action, AllowHosting(_));
+                if !self.active.setup
+                    || self.active.prompts.tab != prompts::Tab::Model
+                    || id != self.active.plan.revision
+                    || (confirm && panel.hosting != Some(id))
+                {
+                    return Err(Error::Invalid("Review the current preset first"));
+                }
+                panel.hosting = None;
+                let mut doc = self.db.run(move |h| h.db.inspect(id))?;
+                if !doc.local_only || self.active.browsing.is_some() || self.active.doc() != doc {
+                    self.active.status =
+                        "Review and save the preset draft before changing model access.".into();
+                    return self.open_page(settings::Page::Setup(prompts::Tab::Presets));
+                }
+                let route = panel.form()?.route;
+                route.check(false)?;
+                if route.check(true).is_ok() {
+                    return Err(Error::Invalid("This model can already use local prompts"));
+                }
+                doc.local_only = false;
+                if doc.for_route(&route).is_err() {
+                    return Err(Error::Invalid(
+                        "An enabled prompt still requires a local model. Review its rules first.",
+                    ));
+                }
+                if !confirm {
+                    panel.hosting = Some(id);
+                    return Ok(());
+                }
+                self.prompt(prompts::Control::Toggle(prompts::Flag::StackLocal, false))?;
+                self.save_preset()?;
+                self.active.status = "Preset saved. Choose Use model when ready.".into();
+            }
             Pick(id) => panel.pick(&id)?,
             CopyRates(id) => {
                 if panel.fields[Field::Model as usize] != id {
@@ -393,7 +656,10 @@ impl Scratch {
             }
             Upstreams(v) => panel.upstreams = v,
             Zdr(v) => panel.zdr = v,
-            Transport(t) => panel.transport = t,
+            Transport(t) => {
+                panel.transport = t;
+                panel.sync_gemini();
+            }
             Plain(v) => panel.plain = v,
             TextOnly(v) => panel.text_only = v,
             Video(v) => panel.video = v,
@@ -406,25 +672,45 @@ impl Scratch {
                     *current = v
                 }
             }
-            New => {
-                *panel = Panel {
-                    list: std::mem::take(&mut panel.list),
-                    ..Default::default()
-                }
-            }
+            New => panel.reset_form(),
             Edit(i) => panel.edit(i)?,
             Apply(i) => {
                 let mut plan = self.active.plan.clone();
-                plan.route = panel.get(i)?.route.clone();
+                let saved = panel.get(i)?.clone();
+                plan.route = saved.route.clone();
+                self.db.run(move |h| h.check_model_access(&saved))?;
                 self.db.bind(self.active.call, &plan)?;
                 self.active.plan = plan;
-                self.active.status = "Applied for next turn".into();
+                panel.edit(i)?;
+                panel.remember(i)?;
+                if self.active.setup && self.active.prompts.tab == prompts::Tab::Model {
+                    self.active.status.clear();
+                } else {
+                    self.active.status = "Applied for next turn".into();
+                }
                 self.active.preview = Default::default();
                 panel.clear();
                 self.refresh_fallback()?;
             }
-            Save => {
+            Save | Use => {
                 let conn = panel.form()?;
+                let activate = matches!(action, Use);
+                if activate
+                    && panel.key.is_empty()
+                    && let Some(saved) = panel.list.iter().position(|c| *c == conn)
+                {
+                    return self.connection(Apply(saved));
+                }
+                let exact = conn.route.clone();
+                // Check the applied revision, including instruction variants,
+                // before saving a key or changing the in-use model.
+                if activate {
+                    let revision = self.active.plan.revision;
+                    let route = exact.clone();
+                    self.db
+                        .run(move |h| h.db.inspect(revision)?.for_route(&route).map(|_| ()))?;
+                }
+
                 // A validation error leaves the key in this secure field.
                 // Changing destination, closing or success clears it.
                 let key = panel.key.clone();
@@ -433,7 +719,15 @@ impl Scratch {
                     Connection::saved(&e.db)
                 })?;
                 panel.clear();
-                self.active.status = "Connection saved. Select Use to switch models.".into()
+                self.active.status = "Model saved".into();
+                if activate {
+                    let index = panel
+                        .list
+                        .iter()
+                        .position(|v| v.route == exact)
+                        .ok_or(Error::Invalid("Saved model unavailable"))?;
+                    return self.connection(Apply(index));
+                }
             }
             Forget(i) => panel.confirm = Some(i),
             Confirm(i) if panel.confirm == Some(i) => {
@@ -450,77 +744,6 @@ impl Scratch {
         }
         Ok(())
     }
-    fn catalog_panel(&self) -> Element<'_, Input, Theme, Renderer> {
-        use Control::*;
-        let c = &self.connections;
-        let send = Input::Connection;
-        let selected = &c.fields[Field::Model as usize];
-        let mut panel = column![
-            row![
-                button(if c.looking_up() {
-                    "Cancel"
-                } else if c.protocol() == "openrouter" {
-                    "Load public models"
-                } else {
-                    "Load local models"
-                })
-                .on_press(send(LoadCatalog)),
-                text_input("Filter by name or model ID", &c.query)
-                    .on_input(|v| Input::Connection(Filter(v)))
-            ]
-            .spacing(8),
-            text(&c.directory.note).size(14)
-        ]
-        .spacing(6);
-        let lower = c.query.trim().to_lowercase();
-        let mut matches = c.directory.models.iter().filter(|m| m.matches(&lower));
-        for model in matches.by_ref().take(6) {
-            let mut line = row![
-                text(format!(
-                    "{}   {}\n{}",
-                    model.id,
-                    model.name,
-                    model.describe()
-                ))
-                .size(14)
-                .width(Fill),
-                button("Select").on_press(send(Pick(model.id.clone())))
-            ]
-            .spacing(6);
-            if &model.id == selected && model.prices.is_some() {
-                line = line.push(button("Copy rates").on_press(send(CopyRates(model.id.clone()))));
-            }
-            panel = panel.push(line);
-        }
-        if matches.next().is_some() {
-            panel = panel.push(text("Showing six results. Narrow the filter for more.").size(14));
-        }
-        panel.into()
-    }
-    fn router_panel(&self) -> Element<'_, Input, Theme, Renderer> {
-        use Control::*;
-        let c = &self.connections;
-        let selected = &c.fields[Field::Model as usize];
-        let mut panel = column![
-            text(ENDPOINT).size(14),
-            text_input("Organization/model ID", selected)
-                .on_input(|v| Input::Connection(Set(Field::Model, v))),
-            self.catalog_panel()
-        ]
-        .spacing(6);
-        if c.capabilities.is_some_and(|v| !v.tools) {
-            panel = panel.push(text(
-                "No tools listed. Use plain text with actions off or choose a model with tools.",
-            ));
-        }
-        panel=panel
-            .push(text_input("Optional upstream provider slugs, in order",&c.upstreams).on_input(|v|Input::Connection(Upstreams(v))))
-            .push(text("Blank lets OpenRouter choose per request. One slug restricts the provider. A comma-separated list allows fallback within that list. A base slug can cover several regions.").size(14))
-            .push(text("Requires parameter support and requests providers that deny data collection. OpenRouter still receives the request.").size(14))
-            .push(checkbox(c.zdr).label("Require zero data retention endpoints").on_toggle(|v|Input::Connection(Zdr(v))))
-            .push(checkbox(c.video).label("Enable video_url input").on_toggle(|v|Input::Connection(Video(v))));
-        panel.into()
-    }
     pub(super) fn text_only(&self) -> bool {
         self.connections
             .list
@@ -528,436 +751,4 @@ impl Scratch {
             .find(|c| c.route == self.active.plan.route)
             .is_some_and(|c| c.generation.text_only)
     }
-    pub(super) fn models(&self) -> Element<'_, Input, Theme, Renderer> {
-        use Control::*;
-        use Field::*;
-        let v = &self.active;
-        let c = &self.connections;
-        let send = Input::Connection;
-        let mut content=column![
-            text("Model for the next turn").size(23),
-            text(format!("{}   ·   {}   ·   {}",v.plan.route.provider,v.plan.route.model,v.plan.route.endpoint)).size(15),
-            text("Conversation history follows the selected model. The current turn keeps its settings."),
-        ].spacing(10);
-        for (i, saved) in c.list.iter().enumerate() {
-            let r = &saved.route;
-            content = content.push(
-                row![
-                    text(format!(
-                        "{} / {}    {} · {:?} · {}\n{}{}",
-                        r.provider,
-                        r.model,
-                        r.protocol,
-                        r.transport,
-                        if saved.ordered { "speak()" } else { "text" },
-                        r.endpoint,
-                        saved
-                            .generation
-                            .router
-                            .as_ref()
-                            .map_or(String::new(), |g| format!(
-                                "\nProviders · {}{}",
-                                if g.providers.is_empty() {
-                                    "Gateway selection".to_owned()
-                                } else {
-                                    g.providers.join(" → ")
-                                },
-                                if g.zdr { " · ZDR" } else { "" }
-                            ))
-                    ))
-                    .size(14)
-                    .width(Fill),
-                    button("Use").on_press(send(Apply(i))),
-                    button("Edit").on_press(send(Edit(i))),
-                    if c.confirm == Some(i) {
-                        button("Confirm removal").on_press(send(Confirm(i)))
-                    } else {
-                        button("Remove").on_press(send(Forget(i)))
-                    }
-                ]
-                .spacing(8),
-            );
-        }
-        let input = |f: Field, hint: &'static str| {
-            text_input(hint, &c.fields[f as usize]).on_input(move |s| send(Set(f, s)))
-        };
-        let protocol = c.protocol();
-        let mode =
-            |p, label| button(label).on_press_maybe((protocol != p).then_some(send(Protocol(p))));
-        let trans = |t, label| {
-            button(label).on_press_maybe((c.transport != t).then_some(send(Transport(t))))
-        };
-        content = content
-            .push(row![
-                container(text("Connection").size(21))
-                    .id("connection")
-                    .width(Fill),
-                button("Clear form").on_press(send(New))
-            ])
-            .push(
-                row![
-                    mode("chat", "Chat"),
-                    mode("responses", "Responses"),
-                    mode("anthropic", "Messages"),
-                    mode("gemini", "Gemini"),
-                    mode("openrouter", "OpenRouter"),
-                    button("Ollama defaults").on_press(send(Ollama))
-                ]
-                .spacing(8)
-                .wrap(),
-            );
-        if protocol == "openrouter" {
-            content = content.push(self.router_panel());
-        } else {
-            content = content
-                .push(
-                    row![
-                        input(Provider, "Provider ID"),
-                        input(Model, "Exact model ID")
-                    ]
-                    .spacing(8),
-                )
-                .push(input(
-                    Destination,
-                    "Full HTTPS endpoint or numeric HTTP loopback URL",
-                ));
-            if c.local_catalog() {
-                content=content.push(self.catalog_panel())
-                    .push(text("Local only checks the address and explicit cloud tags. A local server or alias can forward requests elsewhere.").size(14));
-            }
-            if protocol == "chat" {
-                let profile = |chat: ChatProfile, label: &'static str| {
-                    button(text(label).size(14))
-                        .on_press_maybe((c.chat != chat).then_some(send(Profile(chat))))
-                };
-                content = content
-                    .push(text("Chat compatibility").size(16))
-                    .push(row![
-                        profile(ChatProfile::Standard,"Standard"),
-                        profile(ChatProfile::Automatic,"Automatic tools"),
-                        profile(ChatProfile::Glm,"GLM"),
-                        profile(ChatProfile::DeepSeek,"DeepSeek"),
-                        profile(ChatProfile::KimiPositional,"Kimi positional IDs")
-                    ].spacing(6).wrap())
-                    .push(text(match c.chat {
-                        ChatProfile::Standard => "Ordered replies request a required tool choice.",
-                        ChatProfile::Automatic => "Let the endpoint choose tools. Ordered replies still require speak() or action calls.",
-                        ChatProfile::Glm => "Automatic choice and GLM tool streaming. Leave thinking at default if your model requires it.",
-                        ChatProfile::DeepSeek => "Automatic choice works with DeepSeek thinking. Check media support before sending.",
-                        ChatProfile::KimiPositional => "Automatic choice with name:index IDs for tool results in each assistant block."
-                    }).size(14));
-                if c.chat.thinking_control() {
-                    let thinking = |value, label: &'static str| {
-                        button(text(label).size(14))
-                            .on_press_maybe((c.thinking != value).then_some(send(Thinking(value))))
-                    };
-                    content = content.push(
-                        row![
-                            text("Thinking"),
-                            thinking(None, "Provider default"),
-                            thinking(Some(true), "On"),
-                            thinking(Some(false), "Off")
-                        ]
-                        .spacing(6),
-                    );
-                }
-                content = content.push(
-                    checkbox(c.single_system)
-                        .label("Combine system messages at the start for strict Chat templates")
-                        .on_toggle(|v| Input::Connection(SingleSystem(v))),
-                );
-            }
-        }
-        content=content.push(row![trans(h_call::prompt::Transport::Auto,if protocol=="responses"{"Auto · WebSocket first"}else{"Default HTTP"}),trans(h_call::prompt::Transport::HttpStream,"HTTP stream"),trans(h_call::prompt::Transport::HttpJson,"HTTP JSON")].spacing(8))
-            .push(checkbox(c.plain).label("Plain text with deferred actions instead of ordered speak() calls").on_toggle(move|v|send(Plain(v))))
-            .push(checkbox(c.text_only).label("Text only   ·   Send labels in place of images and videos, including history").on_toggle(move|v|send(TextOnly(v))))
-            .push(text_input("API key   ·   blank keeps this destination’s key",c.key.as_str()).secure(true).on_input(move|s|send(Key(sound::Field(Secret::new(s))))))
-            .push(text("HTTPS requires a key. A key belongs to this provider, protocol and exact URL. Changing any of those clears the field.").size(14))
-            .push(row![container(text("Request timeout in seconds")).id("generation").width(240),input(Timeout,"90   ·   1–3600 per request")].align_y(iced_wgpu::core::Alignment::Center).spacing(8))
-            .push(text("Optional generation settings   ·   empty fields use provider defaults").size(17))
-            .push(row![input(Tokens,"Max tokens"),input(Temperature,"Temperature"),input(TopP,"Top P"),input(Effort,"Reasoning effort")].spacing(8));
-        if Settings::supports_penalties(protocol, c.chat) {
-            content = content.push(
-                row![
-                    input(Frequency, "Frequency penalty · −2 to 2"),
-                    input(Presence, "Presence penalty · −2 to 2")
-                ]
-                .spacing(8),
-            );
-        }
-        if protocol == "gemini" {
-            content=content.push(text(if c.transport==h_call::prompt::Transport::HttpJson {
-                "Use /models/MODEL:generateContent with your model ID and no query string."
-            }else{
-                "Use /models/MODEL:streamGenerateContent. The client adds the SSE query. Keep keys out of the URL."
-            }).size(14)).push(text("Block from the selected risk level").size(17));
-            for (i, (category, _)) in Threshold::CATEGORIES.iter().enumerate() {
-                let mut options = row![text(*category).width(170)].spacing(6);
-                for v in [
-                    Threshold::Provider,
-                    Threshold::Low,
-                    Threshold::Medium,
-                    Threshold::High,
-                    Threshold::None,
-                ] {
-                    options = options.push(
-                        button(text(format!("{v:?}")))
-                            .on_press_maybe((c.safety[i] != v).then_some(send(Safety(i, v)))),
-                    );
-                }
-                content = content.push(options)
-            }
-        }
-        if protocol == "anthropic" {
-            content=content.push(text("Messages requires Max tokens. Effort enables adaptive thinking on compatible models. Use the full /v1/messages URL.").size(14))
-                .push(checkbox(c.cache).label("Request provider prompt caching for long calls. Cache writes may cost extra.").on_toggle(move|v|send(PromptCache(v))))
-                .push(input(Budget,"Manual thinking budget · compatible older models only"))
-                .push(text("Choose effort or a budget. Leave both empty for model defaults. Manual thinking requires at least 1024 tokens and less than Max tokens.").size(14))
-                .push(checkbox(c.legacy).label("Legacy 2023-06-01 API for models with sampling controls").on_toggle(move|v| send(Legacy(v))));
-            if c.legacy {
-                content = content.push(input(
-                    TopK,
-                    "Top K · 0–500 without thinking on compatible models",
-                ));
-            }
-        }
-        if protocol == "chat" {
-            content = content
-                .push(
-                    checkbox(c.usage)
-                        .label("Request streamed usage")
-                        .on_toggle(move |v| send(Usage(v))),
-                )
-                .push(
-                    checkbox(c.modern)
-                        .label("Use max_completion_tokens")
-                        .on_toggle(move |v| send(Modern(v))),
-                )
-                .push(
-                    checkbox(c.video)
-                        .label("Supports video_url attachments")
-                        .on_toggle(move |v| send(Video(v))),
-                );
-        }
-        content = content
-            .push(input(
-                Reject,
-                "Reject replies starting with…   ·   separate prefixes with |",
-            ))
-            .push(container(text("USD per million tokens   ·   optional").size(15)).id("pricing"))
-            .push(
-                row![
-                    input(InputRate, "Input"),
-                    input(OutputRate, "Output"),
-                    input(CacheRead, "Cache read"),
-                    input(CacheWrite, "Cache write")
-                ]
-                .spacing(8),
-            )
-            .push(button("Authorize and save connection").on_press(send(Save)))
-            .push(text("Quick local connection").size(20))
-            .push(text_input("Full loopback URL", &v.endpoint).on_input(Input::Endpoint))
-            .push(text_input("Model ID", &v.model).on_input(Input::Model))
-            .push(
-                row![
-                    button("Chat text").on_press(Input::Local),
-                    button("Chat speak()").on_press(Input::Speak)
-                ]
-                .spacing(8),
-            )
-            .push(text("Responses   ·   speak()"))
-            .push(
-                row![
-                    button("WebSocket").on_press(Input::Responses(h_call::prompt::Transport::Auto)),
-                    button("HTTP stream")
-                        .on_press(Input::Responses(h_call::prompt::Transport::HttpStream)),
-                    button("HTTP JSON")
-                        .on_press(Input::Responses(h_call::prompt::Transport::HttpJson))
-                ]
-                .spacing(8),
-            );
-        scrollable(content.padding(8))
-            .id("settings-panel")
-            .height(Fill)
-            .into()
-    }
-}
-
-#[test]
-fn openrouter_catalog_is_explicit_anonymous_and_separate_from_authorization() -> Result<()> {
-    use serde_json::json;
-    use std::{
-        io::{BufRead, BufReader, Write},
-        net::TcpListener,
-        time::Duration,
-    };
-    use {Control::*, Field::*};
-    let mut app = Scratch::new()?;
-    let listener = TcpListener::bind(("127.0.0.1", 0))?;
-    let endpoint = format!("http://{}/api/v1/models", listener.local_addr()?);
-    app.db.run(move |h| {
-        h.model_list_url = Some(endpoint.parse().unwrap());
-        Ok(())
-    })?;
-    app.connection(Protocol("openrouter"))?;
-    app.connection(Key(sound::Field(Secret::new("keep-private".into()))))?;
-    app.connection(Set(Model, "fixture/unlisted".into()))?;
-    app.connection(Upstreams("test/east, mirror".into()))?;
-    app.connection(Zdr(true))?;
-    assert!(!app.connections.looking_up());
-    let server = std::thread::spawn(move || -> std::io::Result<()> {
-        let (mut stream, _) = listener.accept()?;
-        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-        let mut headers = BufReader::new(stream.try_clone()?).lines();
-        assert_eq!(headers.next().unwrap()?, "GET /api/v1/models HTTP/1.1");
-        for line in headers {
-            let line = line?.to_lowercase();
-            if line.is_empty() {
-                break;
-            }
-            assert!(
-                !line.contains("authorization")
-                    && !line.contains("keep-private")
-                    && !line.contains("fixture/")
-            );
-        }
-        let response=json!({"data":[
-            {"id":"openrouter/auto"},{"id":"fixture/x:online"},{"id":"fixture/image","architecture":{"output_modalities":["image"]}},
-            {"id":"fixture/text","name":"Short","pricing":{"prompt":"-1","completion":"0.000003"},"architecture":{"input_modalities":["text"]},"supported_parameters":[]},
-            {"id":"fixture/r","name":"Relay\nExample","context_length":50000,
-             "architecture":{"input_modalities":["text","image","video"],"output_modalities":["text"]},
-             "supported_parameters":["tools"],"pricing":{"prompt":"0.000001","completion":"0.000004","input_cache_read":"0"}},
-            {"id":"fixture/r"}
-        ]}).to_string();
-        write!(
-            stream,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
-            response.len()
-        )
-    });
-    app.connection(LoadCatalog)?;
-    let limit = Instant::now() + Duration::from_secs(4);
-    while app.connections.looking_up() {
-        assert!(Instant::now() < limit);
-        app.poll()?;
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    server.join().unwrap()?;
-    assert_eq!(app.connections.directory.models.len(), 2);
-    assert_eq!(app.connections.form()?.route.model, "fixture/unlisted");
-    let id = "fixture/r".to_string();
-    assert!(app.connections.listed(&id)?.matches("relayexample"));
-    assert!(app.connections.listed("fixture/text")?.prices.is_none());
-    app.connection(Pick(id.clone()))?;
-    assert!(app.connections.form()?.generation.prices.is_none());
-    app.connection(CopyRates(id))?;
-    app.connection(Save)?;
-    assert!(app.connection(Apply(0)).is_err()); // Local-only preset never leaves the machine.
-    app.connection(Edit(0))?;
-    let cfg = app.connections.form()?;
-    assert_eq!(cfg, app.connections.list[0]);
-    let pp = cfg.generation.prices.unwrap();
-    assert_eq!((pp.input, pp.output, pp.cache_read), (1., 4., Some(0.)));
-    let policy = cfg.generation.router.unwrap();
-    assert!(policy.zdr && policy.capabilities.unwrap().video);
-    assert_eq!(policy.providers, ["test/east", "mirror"]);
-    assert!(cfg.chat_video);
-    assert!(
-        app.connection(Set(Destination, "https://example.invalid/".into()))
-            .is_err()
-    );
-    app.connection(Pick("fixture/text".into()))?;
-    let text = app.connections.form()?;
-    assert!(text.generation.prices.is_none());
-    assert!(!text.chat_video);
-    assert!(!text.generation.router.unwrap().capabilities.unwrap().tools);
-    app.connection(Protocol("chat"))?;
-    assert!(app.connections.form().is_err());
-    Ok(())
-}
-
-#[test]
-fn local_catalog_never_sends_the_form_key_or_mistakes_cloud_inference_for_local() -> Result<()> {
-    use std::{
-        io::{BufRead, BufReader, Write},
-        net::TcpListener,
-        time::Duration,
-    };
-    use {Control::*, Field::*};
-    for invalid in [
-        "https://openai.invalid/v1/chat/completions",
-        "http://127.0.0.1.evil.invalid/v1/chat/completions",
-        "http://user@127.0.0.1/v1/chat/completions",
-        "http://127.0.0.1/v1/chat/completions?key=redacted",
-        "http://localhost/v1/responses",
-        "http://127.0.0.1/elsewhere",
-    ] {
-        assert!(local_url(invalid).is_none(), "{invalid}");
-    }
-    assert_eq!(
-        local_url("http://[::1]:11434/v1/responses")
-            .unwrap()
-            .as_str(),
-        "http://[::1]:11434/v1/models"
-    );
-    let mut app = Scratch::new()?;
-    let server = TcpListener::bind(("127.0.0.1", 0))?;
-    app.connection(Ollama)?;
-    assert!(app.connections.local_catalog());
-    let endpoint = format!("http://{}/v1/chat/completions", server.local_addr()?);
-    app.connection(Set(Destination, endpoint.clone()))?;
-    app.connection(Set(Model, "not-yet-picked".into()))?;
-    app.connection(Key(sound::Field(Secret::new("fixture-key".into()))))?;
-    assert!(!app.connections.looking_up());
-    let worker = std::thread::spawn(move || -> std::io::Result<()> {
-        let (mut c, _) = server.accept()?;
-        c.set_read_timeout(Some(Duration::from_secs(3)))?;
-        let mut headers = BufReader::new(c.try_clone()?).lines();
-        assert_eq!(headers.next().unwrap()?, "GET /v1/models HTTP/1.1");
-        for line in headers {
-            let line = line?.to_lowercase();
-            if line.is_empty() {
-                break;
-            }
-            assert!(
-                !line.contains("authorization")
-                    && !line.contains("fixture-key")
-                    && !line.contains("not-yet-picked")
-            );
-        }
-        let response=serde_json::json!({"data":[{"id":"speech:8b"},{"id":"remote:cloud"},{"id":"speech:8b"},{"id":"line\nbreak"},{"id":7}]}).to_string();
-        write!(
-            c,
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
-            response.len()
-        )
-    });
-    app.connection(LoadCatalog)?;
-    let limit = Instant::now() + Duration::from_secs(4);
-    while app.connections.looking_up() {
-        app.poll()?;
-        assert!(Instant::now() < limit);
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    worker.join().unwrap()?;
-    assert_eq!(app.connections.directory.models.len(), 2);
-    assert_eq!(app.connections.form()?.route.model, "not-yet-picked");
-    app.connection(Pick("remote:cloud".into()))?;
-    assert!(app.connections.form()?.route.check(true).is_err());
-    app.connection(Pick("speech:8b".into()))?;
-    assert_eq!(app.active.plan.route.provider, "script");
-    app.connection(Save)?;
-    app.connection(Apply(0))?;
-    app.connection(Edit(0))?;
-    let cfg = app.connections.form()?;
-    assert_eq!(cfg.route.model, "speech:8b");
-    assert_eq!(cfg.route.endpoint.as_str(), endpoint);
-    assert!(cfg.generation.single_system);
-    app.connection(Set(
-        Destination,
-        "https://example.invalid/v1/chat/completions".into(),
-    ))?;
-    assert!(app.connection(LoadCatalog).is_err());
-    assert!(app.connection(Pick("speech:8b".into())).is_err());
-    Ok(())
 }

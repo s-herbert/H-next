@@ -118,7 +118,7 @@ impl Connection {
             keys.set(&self.scope(), key)?;
         } else if self.route.endpoint.scheme() == "https" && keys.get(&self.scope())?.is_none() {
             return Err(Error::Invalid(
-                "Enter a key to authorize this exact HTTPS endpoint",
+                "Enter an API key for this provider and destination",
             ));
         }
         let changed = list
@@ -156,7 +156,7 @@ impl Connection {
             _ => Self::saved(db)?
                 .into_iter()
                 .find(|v| v.route == *r)
-                .ok_or(Error::Invalid("Select an authorized model in Setup"))?,
+                .ok_or(Error::Invalid("Choose a saved model or add one in Model"))?,
         };
         let rule = h_call::rewrite::Rules::load(db)?.send;
         cfg.generation.send_rule = (!rule.pattern.is_empty()).then_some(rule);
@@ -189,7 +189,9 @@ impl Connection {
                 value.set_sensitive(true);
                 headers.insert(header, value);
             } else if self.route.endpoint.scheme() == "https" {
-                return Err(Error::Invalid("Authorize this endpoint before sending"));
+                return Err(Error::Invalid(
+                    "Open Model and enter the API key for this provider",
+                ));
             }
         }
         Ok(Access {

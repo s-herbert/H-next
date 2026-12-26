@@ -164,6 +164,7 @@ impl Engine {
         Ok(())
     }
     pub(super) fn record_result(&mut self, receipt: Receipt) {
+        self.snapshot.reported(receipt.action, receipt.ok);
         self.output
             .controls
             .timing

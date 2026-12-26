@@ -26,7 +26,7 @@ impl Scratch {
     }
     pub(crate) fn title(&self) -> String {
         self.profile.as_ref().map_or_else(
-            || "H-next   ·   Temporary call".into(),
+            || "H-next   ·   Temporary conversation".into(),
             |p| format!("H-next   ·   {}", p.name),
         )
     }
@@ -53,6 +53,7 @@ impl Scratch {
         };
         let mut connections = connections::Panel::default();
         connections.list = db.run(|h| crate::provider::Connection::saved(&h.db))?;
+        connections.start(&active.plan.route);
         let prose = prose::Panel::new(&db)?;
         let mut app = Self {
             prose,
@@ -72,7 +73,7 @@ impl Scratch {
             active,
             parked: Default::default(),
             state,
-            focus: false,
+            chrome: Default::default(),
             quick: Default::default(),
             placement: Default::default(),
             size: size.clamp(22, 160),
@@ -170,7 +171,7 @@ impl Scratch {
         view.index = selected_index(&deck, row.selected);
         view.deck = deck;
         if retired {
-            view.status = "Missing preset. Choose a replacement in Setup.".into();
+            view.status = "Missing preset. Choose a replacement in Presets.".into();
         }
         Ok(view)
     }
@@ -323,7 +324,7 @@ impl CallView {
             endpoint,
             model,
             status: if b.retired {
-                "Missing preset. Choose a replacement in Setup.".into()
+                "Missing preset. Choose a replacement in Presets.".into()
             } else {
                 String::new()
             },

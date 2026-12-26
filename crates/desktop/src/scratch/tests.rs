@@ -3,6 +3,7 @@ mod endurance;
 mod native;
 mod recovery;
 mod speech;
+mod ui;
 use super::*;
 use iced_widget::text_editor::{Action, Edit};
 use std::time::Duration;
@@ -272,6 +273,8 @@ fn owner_drains_and_dispatches_once_without_window_polling() -> Result<()> {
     let ticket = app.state.ticket;
     assert!(ticket.is_some());
     app.handle(Input::Script(true))?;
+    assert_eq!(app.state.steer_target.as_ref(), "script / A");
+    assert_eq!(app.active.plan.route.model, "B");
     let call = app.active.call;
     // The window never runs tick or acknowledges frames.
     std::thread::sleep(Duration::from_millis(650));
@@ -796,6 +799,12 @@ fn restart_restores_live_child_attribution_quiet_controls_and_unsent_input() -> 
         assert!(Scratch::profile(profile.clone()).is_err());
         app.handle(Input::Compose("parent user".into()))?;
         assert!(app.handle(Input::Send).is_err());
+        assert_eq!(
+            app.workspace_page(),
+            Some(settings::Page::Setup(prompts::Tab::Model))
+        );
+        app.handle(Input::ReturnToStage)?;
+        assert_eq!(app.composed(), "parent user");
         parent = app.active.call;
         assert!(app.db.selected(parent)?.is_none());
         app.handle(Input::Script(true))?;

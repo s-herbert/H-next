@@ -144,19 +144,21 @@ impl Scratch {
         let queued = self.queued();
         let recall = queued || self.state.series.is_some();
         let first = self.active.hints.items.first();
+        let navigate = self.active.composer.content.is_empty() && !self.chrome.composing;
         text_editor(&self.active.composer.content)
             .id("composer")
             .placeholder(if queued {
                 "Enter to steer  ·  Up to edit"
             } else {
-                "Message"
+                "Say something…"
             })
-            .padding(12)
+            .padding([9, 4])
+            .size(17)
             .min_height(20.)
             .max_height(88.)
             .height(iced_wgpu::core::Length::Shrink)
             .on_action(|a| Input::Write(Change::Type(a)))
-            .style(look::editor)
+            .style(look::writing)
             .key_binding(move |key| {
                 if matches!(key.status, Status::Focused { .. })
                     && key.modifiers.command()
@@ -181,6 +183,16 @@ impl Scratch {
                         Key::Named(Named::ArrowUp) if recall && !key.modifiers.command() => {
                             return Some(Binding::Custom(Input::Recall));
                         }
+                        // A completed send leaves the caret here, even
+                        // after the composer has receded.
+                        Key::Named(
+                            Named::ArrowUp
+                            | Named::ArrowDown
+                            | Named::ArrowLeft
+                            | Named::ArrowRight
+                            | Named::PageUp
+                            | Named::PageDown,
+                        ) if navigate && key.modifiers.is_empty() => return None,
                         _ => {}
                     }
                 }

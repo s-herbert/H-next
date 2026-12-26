@@ -75,7 +75,7 @@ impl Map {
     fn new(tree: Branches, found: &[Id], message: Message) -> Result<Self> {
         let selected = tree
             .index(message.id)
-            .ok_or(Error::Invalid("Choose a message in this call"))?;
+            .ok_or(Error::Invalid("Choose a message in this conversation"))?;
         let hits = found
             .iter()
             .filter_map(|&id| tree.index(id))
@@ -165,7 +165,7 @@ impl Map {
             .ok_or(Error::Invalid("Branch changed"))?;
         let message = db.message(n.id)?;
         if message.conversation != self.message.conversation {
-            return Err(Error::Invalid("Branch belongs to a different call"));
+            return Err(Error::Invalid("Branch belongs to another conversation"));
         }
         self.message = message;
         self.selected = i;
@@ -175,8 +175,9 @@ impl Map {
         Ok(())
     }
     pub(super) fn view(&self) -> Element<'_, Input, Theme, Renderer> {
-        use super::look::button;
+        use super::look::{MUTED, STRONG, button};
         use Action::*;
+        use iced_wgpu::core::alignment::Vertical::Center;
         let send = Input::Navigate;
         let m = &self.message;
         let n = &self.tree.nodes[self.selected];
@@ -188,8 +189,10 @@ impl Map {
             .map(|s| format!("   ·   Sidequest {s:?}"))
             .unwrap_or_default();
         let inspector = column![
-            text(format!("{}    ·    {}", m.role.label(), m.id)).size(15),
-            text(&m.name).size(21),
+            text(format!("{}    ·    #{}", m.role.label(), m.id))
+                .size(14)
+                .color(MUTED),
+            text(super::look::short(&m.name, 48)).font(STRONG).size(20),
             text(format!(
                 "Depth {}   ·   {} replies{}{}",
                 n.depth,
@@ -223,6 +226,7 @@ impl Map {
                     .style(super::look::primary)
                     .on_press(send(Jump)),
                 button("Delete reply…")
+                    .style(super::look::danger)
                     .on_press_maybe((m.role == Role::Assistant).then_some(send(Remove))),
             ]
             .spacing(6),
@@ -232,16 +236,17 @@ impl Map {
         let canvas: Element<'_, Input, Theme, Renderer> = Element::new(Graph(self));
         column![
             row![
-                text(format!("Branches   ·   {} messages",self.pos.len())).size(20).width(Fill),
+                text("Branches").size(22).font(STRONG),
+                text(format!("{} messages",self.pos.len())).size(14).color(MUTED).width(Fill),
                 button("Current").on_press(send(Current)),
-                button(text(format!("Match  {hit} / {}",self.hits.len()))).on_press_maybe((!self.hits.is_empty()).then_some(send(Hit))),
+                (!self.hits.is_empty()).then(||button(text(format!("Match  {hit} / {}",self.hits.len()))).on_press(send(Hit))),
                 button("−").on_press(send(Zoom(0.8))),
                 button("+").on_press(send(Zoom(1.25))),
                 button("Fit").on_press(send(Fit)),
                 button("Close").on_press(send(Toggle))
-            ].spacing(8),
+            ].align_y(Center).spacing(8),
             row![canvas,inspector].spacing(18).height(Fill),
-            text("Drag to pan, scroll to zoom. Bright lines mark the active path. Pink marks a search hit. Gold marks a sidequest.").size(14)
+            text("Drag to pan, scroll to zoom. Bright lines follow the active path. Pink marks a match and gold marks a sidequest.").size(13).color(MUTED)
         ].spacing(14).height(Fill).into()
     }
 }
@@ -405,7 +410,7 @@ impl Scratch {
         if self.editing() {
             return false;
         }
-        self.focus = false;
+        self.chrome.search = true;
         true
     }
     pub(super) fn poll_map(&mut self) -> Result<()> {

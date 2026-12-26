@@ -62,3 +62,24 @@ Walk through these moments with an isolated synthetic conversation. Record any g
 - Open settings from an older reply, make an adjustment and come back. Are you still looking at the same reply?
 
 Follow the [native verification plan](architecture.md#verification-architecture) for automated checks. In the handoff, distinguish what was exercised from what still needs a person to judge for comfort.
+
+## First native pass
+
+**25–26 December 2026 · 4B.** H reference `6a0dc7e`, source and tests only. H-next base `04b4538` plus the UI changes. Start a disposable conversation with `pwsh.exe -NoProfile -File tools/check-native.ps1 -Mode Scratch`. Use the offline scripts and synthetic text. See [desktop controls](../README.md#finding-your-way-around).
+
+To capture synthetic screenshots from the native tests, run `H_NEXT_SAVE_TRACE=1 WSLENV="H_NEXT_SAVE_TRACE:$WSLENV" pwsh.exe -NoProfile -File tools/check-native.ps1` from WSL. Look under `target/ui-*.png`.
+
+| Moment | What the isolated Windows checks cover |
+| --- | --- |
+| Enter and return | [Native pointer and keyboard walkthroughs](../crates/desktop/src/scratch/tests/ui.rs) start, rename and reopen a conversation from the title menu. They keep the draft and selected pair across changes to Voice, Prompts and Model. The right drawer leaves the live stage in view. Click the stage or × to close it. |
+| Sit back and browse | At 820 × 560 and 1280 × 820 the composer, preview, side arrows and top controls recede. The reply stays in place. Scrolling and swiping select different pairs and alternatives. Search and quick controls keep input from changing the branch behind them. |
+| Choose a model | The [provider picker](../crates/desktop/src/scratch/connections/view.rs) follows [H’s model drawer](../../H/src/renderer/src/components/drawers/LLMSettingsDrawer.tsx). Pick a provider and model by name. Starting with a draft opens the picker on Send. The message waits for another Send after setup. Thinking appears where supported. Networking and manual IDs live in Advanced or Custom provider. [Tests](../crates/desktop/src/scratch/connections/tests.rs) save each built-in choice with disposable credentials, restore per-model settings and check the separate permission to use a hosted model. |
+| Change prompts | Open [Prompts](../crates/desktop/src/scratch/prompts/view/stack.rs) directly from the stage. Change a preset, toggle or reorder a row, then edit it in the same drawer. Organize separates move selection from turning prompts on and off. A draft survives switching drawers and returning to the stage. |
+| Listen and act | [Loopback ElevenLabs tests](../crates/desktop/src/scratch/tests/speech.rs) distinguish Stop voice and Stop turn on stage and in Prompts, keep pending actions behind speech and check that cached replay cannot repeat an action or its notice. [Player tests](../crates/desktop/src/scratch/media/tests.rs) exercise hover, scrolling, pinning, drag and drop, volume and independent seeking with silent fixtures. [Gesture tests](../crates/desktop/src/scratch/media/listening/tests.rs) cover taps, holds, confirmation and a change of song mid-gesture. |
+| Adjust and resume | [Window tests](../crates/desktop/src/window.rs) cover input with combined monitor scaling and zoom, prompt selection, an injected paste, IME composition, Ctrl+K jumps and restoring the Voice scroll position. [Variables](../crates/desktop/src/scratch/prompts/view/variables.rs) puts source, current value and editable scope together. The broader variable system remains separate. |
+
+The [stage layout](../crates/desktop/src/scratch/stage/layout.rs) places groups independently of the caption scene. Placement is automatic for now. Repositioning controls and a customizable replay strip can come later. Explicit tool replay stays in Plugins.
+
+**Player.** The [listening controls](../crates/desktop/src/scratch/media/listening.rs) follow H’s [playlist](../../H/src/renderer/src/components/media/ListeningPlaylistOverlay.tsx) and [seek bar](../../H/src/renderer/src/components/media/AudioSeekBar.tsx). Hover reveals the next songs above the current title. Clicking the title pins the queue. Drag to reorder or remove a song. The Player drawer offers arrows as well. The clock covers the current song only, avoiding a background scan of every queued file. The speech line at the top is read-only because native speech has no seek command.
+
+**For hands-on review in 4C**, try the [five moments above](#how-to-judge-the-pass) on a real display. Judge whether controls reveal promptly and get out of the way, whether the two stop controls are unmistakable and whether a long guided session needs a settings detour. Check legibility on bright moving video, real trackpad behavior, keyboard composition and assistive technology. Physical sync, live services and the separate caption animation pass remain open.

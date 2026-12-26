@@ -49,6 +49,20 @@ impl Drop for Session {
     }
 }
 impl Session {
+    #[cfg(test)]
+    pub(crate) fn simulated(rt: &tokio::runtime::Runtime) -> (Self, Arc<AtomicBool>) {
+        let (_, state) = watch::channel(Status::default());
+        let finish = Arc::new(AtomicBool::new(false));
+        let task = rt.spawn(std::future::pending::<()>());
+        (
+            Self {
+                state,
+                finish: finish.clone(),
+                task,
+            },
+            finish,
+        )
+    }
     pub fn finish(&self) {
         self.finish.store(true, Release)
     }

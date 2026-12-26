@@ -9,6 +9,7 @@ pub(super) struct Deck {
     pub epoch: u64,
     pub picture: Option<Frame>,
     pub labels: Arc<[String]>,
+    title_ranges: Arc<[std::ops::Range<usize>]>,
     pub duration: Option<i64>,
     running: bool,
     done: bool,
@@ -31,6 +32,15 @@ pub(super) struct Deck {
 impl Deck {
     pub fn names(&mut self) {
         self.labels = self.list.items.iter().map(|item| item.title()).collect();
+        if self.bus == MUSIC {
+            self.title_ranges = self
+                .list
+                .items
+                .iter()
+                .zip(self.labels.iter())
+                .map(|(item, name)| listening_title(&item.path, name))
+                .collect();
+        }
     }
     pub fn working(&self) -> bool {
         self.running || self.video.is_some()
@@ -41,6 +51,7 @@ impl Deck {
     pub fn state(&self, controls: &Gates) -> State {
         State {
             labels: self.labels.clone(),
+            title_ranges: self.title_ranges.clone(),
             index: self.list.selected,
             running: self.running,
             waiting: self.waiting,
@@ -466,5 +477,53 @@ impl Deck {
             }
         }
         Ok(())
+    }
+}
+
+// Match H's listeningDisplayName. Only strip exact, lowercase kebab-case
+// prefixes. Prompt variables and the Player drawer keep the real filename.
+fn listening_title(path: &Path, name: &str) -> std::ops::Range<usize> {
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    fn kebab(s: &str) -> bool {
+        s.split('-').all(|word| {
+            !word.is_empty()
+                && word
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        })
+    }
+    fn trim<'s>(s: &'s str, folder: &Path) -> Option<&'s str> {
+        let prefix = folder.file_name()?.to_str()?;
+        kebab(prefix).then_some(())?;
+        s.strip_prefix(prefix)?.strip_prefix('-')
+    }
+    let Some(dir) = path.parent().filter(|_| kebab(stem)) else {
+        return 0..stem.len();
+    };
+    let tail = dir
+        .parent()
+        .and_then(|parent| trim(stem, parent))
+        .and_then(|s| trim(s, dir))
+        .or_else(|| trim(stem, dir))
+        .unwrap_or(stem);
+    stem.len() - tail.len()..stem.len()
+}
+
+#[test]
+fn playlist_abbreviates_only_matching_folder_names() {
+    for (name, title) in [
+        ("second-file.mp3", "file"),
+        ("first-second-long-file.mp3", "long-file"),
+        ("another-file.mp3", "another-file"),
+        ("Second-file.mp3", "Second-file"),
+        ("second_file.mp3", "second_file"),
+        ("second-rêve.mp3", "second-rêve"),
+        ("second--file.mp3", "second--file"),
+    ] {
+        let path = Path::new("first").join("second").join(name);
+        assert_eq!(&name[listening_title(&path, name)], title);
     }
 }

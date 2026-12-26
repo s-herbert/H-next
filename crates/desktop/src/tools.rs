@@ -12,7 +12,7 @@ pub const QUEST: u64 = 1;
 pub const VOICE_FX: u64 = 4;
 pub fn voice_effect() -> Entry {
     Entry{package:"core".into(),activation:VOICE_FX,spec:Tool{
-        name:"voice_fx".into(),description:"Change your voice for the next spoken steps of this call. Audio tracks are unaffected.".into(),
+        name:"voice_fx".into(),description:"Change your voice for the next spoken steps of this conversation. Audio tracks are unaffected.".into(),
         fields:[("preset".into(),Field{description:"Ethereal uses subtle doubles and a long room. Dreamy stereo echoes adds distinct repeats. Off restores the natural voice.".into(),required:true,
             kind:Kind::Choice(h_call::voice_fx::Preset::ALL.map(|p|p.key().into()).into())})].into(),any_of:vec![],replayable:true
     }}

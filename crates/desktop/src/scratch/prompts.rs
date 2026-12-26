@@ -9,6 +9,7 @@ mod view;
 pub enum Tab {
     #[default]
     Model,
+    Stack,
     Prompts,
     Rules,
     Variables,
@@ -60,6 +61,10 @@ pub enum Control {
     FindText(bool),
     ReplaceText(bool),
     Select(u32),
+    OpenBlock(u32),
+    Arrange(bool),
+    EnableBlock(u32, bool),
+    StepBlock(u32, bool),
     Add(Kind),
     Move(isize),
     Delete,
@@ -74,6 +79,8 @@ pub enum Control {
     DropVariant,
     Variable(String),
     Value(String),
+    FilterValues(String),
+    ClearVariable,
     StoreVar(bool),
     EditVar(bool, String),
     AddChoice,
@@ -149,16 +156,24 @@ struct Marked {
     revision: Option<Id>,
     description: String,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VariableSource {
+    Conversation,
+    Plugin,
+    App,
+}
 #[derive(Default)]
 pub(super) struct Panel {
     pub tab: Tab,
+    pub(super) applied_local: bool,
+    arrange: bool,
     filter: String,
     page: usize,
     marked_blocks: std::collections::BTreeSet<u32>,
     search: bool,
     needle: String,
     replacement: String,
-    presets: Vec<(Id, String, Id)>,
+    pub(super) presets: Vec<(Id, String, Id)>,
     pickers: [Picker; 3],
     earlier: String,
     marked: Option<Marked>,
@@ -174,6 +189,10 @@ pub(super) struct Panel {
     var: String,
     edit_var: Option<(bool, String)>,
     value: String,
+    variable_filter: String,
+    // The staged map can differ from the saved values used by Preview.
+    // Keep the source of each value separate from its editable draft.
+    sources: BTreeMap<String, VariableSource>,
     call_vars: BTreeMap<String, String>,
     context_edited: bool,
     tags: String,
@@ -234,6 +253,8 @@ impl Panel {
         self.pins = vec![];
         self.updates = vec![];
         self.values.clear();
+        self.sources.clear();
+        self.variable_filter.clear();
         self.cancel_context();
         self.reserved.clear();
         self.context_edited
@@ -327,7 +348,7 @@ fn insert(doc: &mut Preset, kind: Kind) -> Result<u32> {
     let id = doc.next_block_id()?;
     let title = match kind {
         Kind::Instruction { .. } => "New prompt",
-        Kind::History { .. } => "Chat history",
+        Kind::History { .. } => "Conversation history",
         Kind::Group => "Group",
         Kind::CharacterMarker => "Character insertion point",
     };
@@ -364,7 +385,9 @@ fn edit(draft: &mut Draft, action: Control, route: &Route) -> Result<()> {
                         | Field::Steering
                 )
             {
-                return Err(Error::Invalid("Chat history must always be enabled"));
+                return Err(Error::Invalid(
+                    "Conversation history must always be enabled",
+                ));
             }
             set(b, variant, field, value)
         });
@@ -372,6 +395,18 @@ fn edit(draft: &mut Draft, action: Control, route: &Route) -> Result<()> {
     let mut doc = draft.document();
     let existing = doc.blocks.iter().position(|b| b.id == target);
     match action {
+        EnableBlock(id, enabled) => {
+            let block = doc
+                .blocks
+                .iter_mut()
+                .find(|b| b.id == id)
+                .ok_or(Error::Invalid("Choose a prompt"))?;
+            if matches!(block.kind, Kind::History { .. }) {
+                return Err(Error::Invalid("History must always be enabled"));
+            }
+            toggle(block, None, Flag::Enabled, enabled)?;
+        }
+        StepBlock(id, down) => doc.step_block(id, down)?,
         Select(id) => {
             target = id;
             variant = None
@@ -393,7 +428,7 @@ fn edit(draft: &mut Draft, action: Control, route: &Route) -> Result<()> {
                             .any(|b| b.id != target && matches!(b.kind, Kind::History { .. })) => {}
                     _ => {
                         return Err(Error::Invalid(
-                            "Chat history must stay in the stack and always be enabled",
+                            "Conversation history must stay in the stack and always be enabled",
                         ));
                     }
                 }
@@ -542,7 +577,8 @@ impl Scratch {
         let call = self.active.call;
         self.active.prompts.cancel_context();
         let need_time = self.active.setup && self.active.prompts.tab == Tab::Variables;
-        let (list, pins, updates, vars, state, tools, blocked, reserved, history) =
+        let applied = self.active.plan.revision;
+        let (local_only, list, pins, updates, vars, state, tools, blocked, reserved, history) =
             self.db.run(move |h| {
                 let live = h.observations();
                 let mut values = h.db.call_values(call, &live)?;
@@ -551,10 +587,11 @@ impl Scratch {
                     values.values.entry(name.into()).or_default();
                 }
                 Ok((
+                    h.db.inspect(applied)?.local_only,
                     h.db.presets()?,
                     h.db.shared_prompts()?,
                     h.db.available_updates(&doc)?,
-                    values.values,
+                    values,
                     h.db.call_state(call)?,
                     h.inventory(call)?,
                     h.blocked.clone(),
@@ -581,6 +618,7 @@ impl Scratch {
                 ))
             })?;
         let current = &mut self.active.prompts;
+        current.applied_local = local_only;
         if let Some((reader, tip, doc)) = history {
             current.intervals = Some(query::Query::start("branch-time", move |cancel| {
                 reader.branch_intervals(call, tip, &doc, cancel)
@@ -594,6 +632,20 @@ impl Scratch {
                 .map(|(_, name, _)| name.clone())
                 .unwrap_or_default();
         }
+        current.sources = vars
+            .values
+            .keys()
+            .map(|name| {
+                let source = if vars.sampled.get(name).is_some_and(|&owner| owner != 0) {
+                    VariableSource::Plugin
+                } else if state.variables.contains_key(name) {
+                    VariableSource::Conversation
+                } else {
+                    VariableSource::App
+                };
+                (name.clone(), source)
+            })
+            .collect();
         if !current.context_edited && (reset || current.speaker.is_empty()) {
             current.speaker = self.active.plan.display.clone();
             current.call_vars = state.variables;
@@ -604,6 +656,9 @@ impl Scratch {
         current.presets = list;
         current.marked = None;
         if reset {
+            current.filter.clear();
+            current.page = 0;
+            current.arrange = false;
             current.pickers = Default::default();
             current.earlier.clear();
         }
@@ -614,7 +669,7 @@ impl Scratch {
             current.refresh_catalog(catalog, self.active.preset);
         }
         current.updates = updates;
-        current.values = vars;
+        current.values = vars.values;
         Ok(())
     }
     fn use_preset(&mut self, revision: Id) -> Result<()> {
@@ -691,13 +746,30 @@ impl Scratch {
         if !matches!(action, Retire(true)) {
             panel.retire = false
         }
-        if matches!(
-            action,
-            Speaker(_) | Expiry(_) | Tags(_) | StoreVar(true) | RemoveVar(true, _)
-        ) {
+        if matches!(action, Speaker(_) | Expiry(_) | Tags(_)) {
             panel.context_edited = true;
         }
         match action {
+            Arrange(value) => {
+                panel.tab = Tab::Stack;
+                panel.arrange = value;
+            }
+            OpenBlock(id) => {
+                if !self.active.draft.base().blocks.iter().any(|b| b.id == id) {
+                    return Err(Error::Invalid("Choose a prompt"));
+                }
+                if self.active.draft.selected() != id {
+                    edit(&mut self.active.draft, Select(id), &self.active.plan.route)?;
+                }
+                panel.tab = Tab::Prompts;
+            }
+            add @ Add(_) if panel.tab == Tab::Stack => {
+                panel.arrange = false;
+                edit(&mut self.active.draft, add, &self.active.plan.route)?;
+                panel.filter.clear();
+                panel.page = self.active.draft.base().blocks.len().saturating_sub(1) / PAGE;
+                panel.tab = Tab::Prompts;
+            }
             Show(tab) => {
                 panel.tab = tab;
                 self.refresh_prompts(false)?;
@@ -760,6 +832,12 @@ impl Scratch {
             Speaker(s) => panel.speaker = s,
             Variable(s) => panel.var = s,
             Value(s) => panel.value = s,
+            FilterValues(s) => panel.variable_filter = s,
+            ClearVariable => {
+                panel.edit_var = None;
+                panel.var.clear();
+                panel.value.clear();
+            }
             SaveCall => {
                 if split(&panel.tags).iter().any(|name| observed_tag(name)) {
                     return Err(Error::Invalid(
@@ -850,7 +928,11 @@ impl Scratch {
                         }
                     }
                 }
-                if !local {
+                if local {
+                    // Rejected edits must leave the conversation save action
+                    // in the same state as before validation.
+                    panel.context_edited = true;
+                } else {
                     self.active.draft.open(
                         doc,
                         Some(self.active.draft.selected()),

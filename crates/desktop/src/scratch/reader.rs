@@ -18,6 +18,9 @@ const PAUSE: NodeId = NodeId(8);
 const PROMPT: NodeId = NodeId(9);
 const HOLD: NodeId = NodeId(10);
 const SEARCH: NodeId = NodeId(11);
+const STOP_VOICE: NodeId = NodeId(12);
+const SKIP: NodeId = NodeId(13);
+const FIND_REPLY: NodeId = NodeId(14);
 
 #[derive(Default)]
 struct Spoken {
@@ -116,6 +119,8 @@ impl Reader {
         match request.target_node {
             HOLD if app.state.busy() || app.state.dialogue_held => Some(Input::HoldDialogue),
             STOP if app.state.active.is_some() => Some(Input::Stop),
+            SKIP if app.state.replay.is_some() || app.state.checking_voice => Some(Input::Skip),
+            STOP_VOICE if app.can_stop_voice() => Some(Input::Sound(sound::Control::StopVoice)),
             PAUSE if app.state.busy() || app.state.paused || app.state.ongoing => {
                 Some(Input::Pause)
             }
@@ -173,6 +178,14 @@ impl Reader {
             if focus == Some(&WidgetId::new("composer")) {
                 focused = INPUT
             }
+            if app.search_open() {
+                let mut field = Node::new(Role::SearchInput);
+                field.set_label("Find in this conversation");
+                nodes.push((FIND_REPLY, field));
+                if focus == Some(&WidgetId::new("call-search")) {
+                    focused = FIND_REPLY;
+                }
+            }
         } else {
             self.spoken = Spoken::default();
             self.announcement.clear();
@@ -216,6 +229,18 @@ impl Reader {
                     "Hold reply"
                 }),
             ))
+        }
+        if app.state.replay.is_some() || app.state.checking_voice {
+            nodes.push((
+                SKIP,
+                control(if app.state.checking_voice {
+                    "End test"
+                } else {
+                    "Skip replay"
+                }),
+            ));
+        } else if app.can_stop_voice() {
+            nodes.push((STOP_VOICE, control("Stop voice and continue with captions")));
         }
         if app.state.active.is_some() {
             nodes.push((STOP, control("Stop turn")))
@@ -300,4 +325,43 @@ fn updates_follow_logical_pair_order_and_ignore_hidden_setup() {
     assert!(reader.tree(&app, None).nodes.is_empty());
     app.update(Input::Setup);
     assert!(!format!("{:?}", reader.tree(&app, None)).contains("private in setup"));
+}
+
+#[test]
+fn assistive_transport_targets_only_the_current_playback() {
+    let mut app = Scratch::new().unwrap();
+    let mut reader = Reader::default();
+    reader.start();
+    let click = |target_node| ActionRequest {
+        action: Act::Click,
+        target_tree: TreeId::ROOT,
+        target_node,
+        data: None,
+    };
+    app.state.active = Some((7, 8));
+    app.state.speaking = true;
+    let tree = reader.tree(&app, None);
+    assert!(tree.nodes[0].1.children().contains(&STOP_VOICE));
+    assert!(matches!(
+        reader.action(&app, &click(STOP_VOICE)),
+        Some(Input::Sound(sound::Control::StopVoice))
+    ));
+    app.state.replay = Some(1);
+    let tree = reader.tree(&app, None);
+    assert!(tree.nodes[0].1.children().contains(&SKIP));
+    assert!(!tree.nodes[0].1.children().contains(&STOP_VOICE));
+    assert!(reader.action(&app, &click(STOP_VOICE)).is_none());
+    assert!(matches!(
+        reader.action(&app, &click(SKIP)),
+        Some(Input::Skip)
+    ));
+    assert!(matches!(
+        reader.action(&app, &click(STOP)),
+        Some(Input::Stop)
+    ));
+    app.toggle_search();
+    assert_eq!(
+        reader.tree(&app, Some(&WidgetId::new("call-search"))).focus,
+        FIND_REPLY
+    );
 }

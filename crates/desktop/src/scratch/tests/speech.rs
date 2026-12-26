@@ -203,6 +203,13 @@ fn multi_utterance_voice_action_captions_stop_tts_then_cache_only_replay() -> Re
     let server = service.join().unwrap();
     assert!(paused && saw_final && stopped.unwrap().elapsed() >= Duration::from_millis(500));
     assert_eq!(app.state.effect, Fx::Off);
+    let notices = app.state.activity.clone();
+    assert_eq!(notices.len(), 2);
+    assert!(
+        notices
+            .iter()
+            .all(|a| a.label == "voice_fx" && a.ok == Some(true))
+    );
     assert_eq!(
         app.active.card.answer,
         "All set for this.\n\nBreathe in.\n\nTake your time."
@@ -243,6 +250,9 @@ fn multi_utterance_voice_action_captions_stop_tts_then_cache_only_replay() -> Re
             .is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
     );
     assert_eq!(saved, app.db.run(move |h| h.db.effects(id))?);
+    // History playback must not reannounce earlier actions, even if a
+    // previously displayed notice has aged out while we were listening.
+    assert!(std::sync::Arc::ptr_eq(&notices, &app.state.activity));
     // Eviction after a successful probe must never turn a free play into
     // a synthesis request, even when a live credential is still available.
     while app.active.card.probe.is_some() {
@@ -1467,5 +1477,83 @@ fn missing_replacement_device_skips_dependencies_only_after_the_retries() -> Res
             }
         }
     }
+    Ok(())
+}
+
+// Both controls must be reachable even at minimum width. A stopped voice
+// keeps the turn alive. A stopped turn never releases the next action.
+#[test]
+#[ignore = "offscreen GPU, loopback ElevenLabs fixture, simulated audio output"]
+fn voice_and_turn_stop_buttons_are_independent() -> Result<()> {
+    stop_buttons(false)?;
+    stop_buttons(true)
+}
+
+fn stop_buttons(drawer: bool) -> Result<()> {
+    use super::ui::{click, frame};
+    let mut display = crate::window::probe::Display::new(820, 560);
+    let (mut app, driver, speech, worker) = scripted(vec![
+        ("speak", json!({"text":"First."})),
+        ("voice_fx", json!({"preset":"ethereal"})),
+        (
+            "speak",
+            json!({"text":"Now just take another moment and breathe."}),
+        ),
+        ("voice_fx", json!({"preset":"off"})),
+    ])?;
+    let service = thread::spawn(move || {
+        for _ in 0..2 {
+            let mut socket = accept(&speech);
+            let data = read_request(&mut socket, "/voice", None).unwrap();
+            respond(socket, line(data["text"].as_str().unwrap()));
+        }
+    });
+    let mut clock = Clock::new(driver);
+    while app.state.effect != Fx::Ethereal || !app.state.caption.contains("Now") {
+        clock.step(&mut app)?;
+    }
+    app.handle(Input::Pause)?;
+    worker.join().unwrap();
+    service.join().unwrap();
+    assert!(app.state.speaking && app.state.active.is_some());
+    assert_eq!(app.state.activity.len(), 1);
+    app.chrome.welcome();
+    frame(&mut display, &mut app, Instant::now(), 820, "live-voice");
+    if drawer {
+        let cue = app.state.cue.clone();
+        app.handle(Input::Section(settings::Page::Setup(prompts::Tab::Stack)))?;
+        frame(&mut display, &mut app, Instant::now(), 820, "live-prompts");
+        assert_eq!(app.state.cue, cue);
+        assert!(app.can_stop_voice());
+        click(&mut display, &mut app, 624., 80.);
+        assert_eq!(
+            app.workspace_page(),
+            Some(settings::Page::Setup(prompts::Tab::Stack))
+        );
+    } else {
+        click(&mut display, &mut app, 551., 38.);
+    }
+    assert!(!app.state.speaking && app.state.active.is_some());
+    assert!(app.state.paused);
+    if drawer {
+        frame(
+            &mut display,
+            &mut app,
+            Instant::now(),
+            820,
+            "drawer-voice-stopped",
+        );
+        click(&mut display, &mut app, 624., 80.);
+        assert!(app.state.active.is_some());
+        click(&mut display, &mut app, 520., 80.);
+    } else {
+        frame(&mut display, &mut app, Instant::now(), 820, "voice-stopped");
+        click(&mut display, &mut app, 551., 38.);
+        assert!(app.state.active.is_some());
+        click(&mut display, &mut app, 460., 38.);
+    }
+    assert!(app.state.active.is_none());
+    assert_eq!(app.state.activity.len(), 1);
+    assert_eq!(app.state.effect, Fx::Ethereal);
     Ok(())
 }

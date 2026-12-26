@@ -3,7 +3,7 @@
 use super::query::Query;
 use super::*;
 
-const SEARCHING: &str = "Searching this call…";
+const SEARCHING: &str = "Searching this conversation…";
 struct Work {
     read: Query<Vec<Id>>,
     movement: isize,

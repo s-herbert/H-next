@@ -236,9 +236,17 @@ The [December review](phase-4-review.md) covers `3a6af9f`. The [recovery checks]
 - **G1, G2** · [Provider tests](../crates/call/tests/protocols.rs) retain the first partial speech after reasoning and filter failed requests down to safe usage fields. [Receipt checks](../crates/call/tests/live.rs) replace a provisional price when the final usage makes it unknowable and retire pending writes for a deleted reply. Stop during a failed preview save retains the measured speech separately from text revealed on Stop.
 - **P1, D1, C2** · [Attachment previews](../crates/desktop/src/scratch/tests/continuity.rs) follow staged files and the images actually sent from earlier steers. [Locked storage](../crates/desktop/src/scratch/tests/recovery/writes.rs) tests keep the visible pair and its command targets together. A completed or cancelled summary saves its usage once after recovery without issuing a second model request.
 
+### First desktop UI pass · 25–26 December
+
+**D1, C1, L2a–c, L3, P1** · The [UI walkthrough](ui-pass.md#first-native-pass) records the H references, native tests, changes to navigation and remaining hands-on checks. The [placement decision](architecture.md#what-belongs-on-screen) leaves room for movable controls.
+
+**G2, P1, D1** · H’s [model drawer](../../H/src/renderer/src/components/drawers/LLMSettingsDrawer.tsx) and [providers](../../H/src/main/providers/llm/index.ts) inform the [named choices](../crates/desktop/src/scratch/connections/services.rs). Credentials and local-only restrictions remain independent of model selection. [Drawer tests](../crates/desktop/src/scratch/tests/ui.rs) use a pointer to toggle, reorder and edit prompts, choose a model and return to the same reply with both drafts intact.
+
+**L3, D1** · H’s [playlist](../../H/src/renderer/src/components/media/ListeningPlaylistOverlay.tsx) and [track names](../../H/src/renderer/src/components/media/listeningDisplayName.ts) inform the [lower-left queue](../crates/desktop/src/scratch/media/listening.rs). Native tests use silent tracks, including duplicate names. The controller checks the current item and playlist identity before committing a drag.
+
 ### Next integration work
 
-The offline 4B checks now cover the approved call workflows. Keep Phase 4 open for [device timing, live providers and hands-on desktop checks](core-verification.md#remaining-evidence). Verify the intermittent 4K delay on a physical display. See the [roadmap](roadmap.md#execution-order) for exit criteria.
+The offline 4B checks now cover the approved conversation workflows. Keep Phase 4 open for [device timing, live providers and hands-on desktop checks](core-verification.md#remaining-evidence). Verify the intermittent 4K delay on a physical display. See the [roadmap](roadmap.md#execution-order) for exit criteria.
 
 ### Decisions and blockers
 

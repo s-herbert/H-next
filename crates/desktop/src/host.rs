@@ -1,5 +1,6 @@
 //! Single off-window owner of the profile and playback clock.
 //! Commands are serialized. A stalled subscriber cannot stall publication.
+mod activity;
 mod guidance;
 mod journal;
 mod turn;
@@ -34,6 +35,8 @@ pub(crate) use urgent::Hotkeys;
 #[derive(Clone, Default)]
 pub(crate) struct Snapshot {
     pub plugin: crate::plugins::View,
+    pub activity: Arc<Vec<activity::Activity>>,
+    passage_extent: Option<usize>,
     pub ongoing: bool,
     pub voice_peak: u32,
     pub voice_gap: bool,
@@ -63,7 +66,7 @@ pub(crate) struct Snapshot {
     pub voice_enabled: bool,
     pub dictation_enabled: bool,
     pub ticket: Option<u64>,
-    pub queue_hint: Arc<str>,
+    pub steer_target: Arc<str>,
     pub series: Option<Series>,
     pub paused: bool,
     pub dialogue_held: bool,
@@ -123,10 +126,19 @@ impl Snapshot {
     }
     fn clear_line(&mut self) {
         self.clip = None;
+        self.passage_extent = None;
         self.reveal("");
         self.cue = None;
         self.upcoming = None;
         self.projection = None;
+    }
+    /// Follow the same display projection as the caption, even when
+    /// muted. Never expose later words or advance the playback clock.
+    pub fn passage_position(&self) -> Option<f32> {
+        let cue = self.cue.as_ref()?;
+        let end = self.passage_extent? as f32;
+        let width = cue.text.len().saturating_sub(cue.accent_from) as f32;
+        Some(((cue.at as f32 + width * cue.fraction) / end).clamp(0., 1.))
     }
     pub fn busy(&self) -> bool {
         self.active.is_some()
@@ -290,11 +302,9 @@ impl Engine {
             .db
             .setup(call)?
             .filter(|s| !s.retired)
-            .ok_or(Error::Invalid(
-                "Choose a valid preset in Setup before sending",
-            ))?;
+            .ok_or(Error::Invalid("Choose a preset in Prompts before sending"))?;
         if b.plan.route.provider == "unconfigured" {
-            return Err(Error::Invalid("Choose a model in Setup before sending"));
+            return Err(Error::Invalid("Choose a model before sending"));
         }
         Ok(b.plan)
     }
@@ -310,6 +320,10 @@ impl Engine {
         self.player.open(&self.db, call)?;
         self.sync();
         Ok(())
+    }
+    #[cfg(feature = "media")]
+    pub fn media_view(&self) -> &crate::player::View {
+        &self.snapshot.media
     }
     #[cfg(feature = "media")]
     pub fn media(&mut self, call: Id, slot: usize, cmd: crate::player::Command) -> Result<()> {
@@ -335,9 +349,7 @@ impl Engine {
         route: Option<h_call::prompt::Route>,
     ) -> Result<()> {
         if route.is_some() && self.blocked.contains("core/inspect_video_frame") {
-            return Err(Error::Invalid(
-                "Frame inspection is blocked in Setup → Tools",
-            ));
+            return Err(Error::Invalid("Frame inspection is blocked in Tools"));
         }
         if let Some(target) = &route
             && &self.ensure_bound(call)?.route != target
@@ -438,8 +450,8 @@ impl Engine {
         self.snapshot.active = Some((a.turn, a.request));
         // The queue follows the selected connection on its next turn.
         // Steering instead goes to the already accepted request's route.
-        self.snapshot.queue_hint = format!(
-            "Queued   ·   Up to edit   ·   Enter steers {} / {}{}",
+        self.snapshot.steer_target = format!(
+            "{} / {}{}",
             a.route().provider,
             a.route().model,
             if a.generation().text_only {
@@ -546,6 +558,11 @@ impl Engine {
             self.start(call, source, &draft)?;
         }
         Ok(self.snapshot.for_ui())
+    }
+    /// A restored profile can contain saved routes without their vault
+    /// entries. Check a selection locally before making it the next model.
+    pub fn check_model_access(&self, connection: &Connection) -> Result<()> {
+        connection.authorize(&self.keys).map(|_| ())
     }
     pub fn configure(&mut self, connection: Connection, key: Secret) -> Result<()> {
         let rotate = !key.is_empty();
@@ -1252,6 +1269,7 @@ impl Engine {
                 .filter(|_| self.playback.piece().is_some() && !self.playback.paused())
                 .map(|p| p.projection(now + ahead));
             self.snapshot.cue = self.playback.project(ahead, source);
+            self.snapshot.passage_extent = self.playback.passage_extent();
             self.snapshot.upcoming = self
                 .playback
                 .successor(ahead, source, |frame| {
@@ -1403,6 +1421,7 @@ impl Engine {
             return Ok(None);
         }
         self.output.controls.timing.action(action, None);
+        self.snapshot.dispatched(action, &exposed);
         let current = self.live.as_mut().unwrap();
         let entry = current
             .offer
@@ -1944,6 +1963,7 @@ impl Host {
                 cue.advance_samples(span.elapsed(onset, target));
             }
             state.motion = latest.motion;
+            state.passage_extent = latest.passage_extent;
         }
     }
     pub fn snapshot(&self) -> Snapshot {

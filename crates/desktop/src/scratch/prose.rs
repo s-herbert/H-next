@@ -145,24 +145,72 @@ impl Scratch {
     }
     pub(super) fn prose_view(&self) -> Element<'_, Input, Theme, Renderer> {
         use Control::*;
+        use iced_wgpu::core::{Alignment::Center, text::Wrapping};
+        use iced_widget::{checkbox, column};
+        use look::{button, heading, hint, section, text_input};
+
         let p = &self.prose;
-        let field = |hint: &'static str, value: &str, set: fn(String) -> Control| {
-            text_input(hint, value).on_input(move |s| Input::Prose(set(s)))
+        let field = |label: &'static str, placeholder, value: &str, set: fn(String) -> Control| {
+            column![
+                hint(label),
+                text_input(placeholder, value).on_input(move |s| Input::Prose(set(s)))
+            ]
+            .spacing(4)
+            .width(Fill)
         };
-        scrollable(iced_widget::column![
-            text("Text rules for this profile").size(23),
-            text("Leave the pattern empty to turn off a rule. Rules apply across presets and conversations.").size(15),
-            text("On screen").size(18),
-            text("Change reply text and revealed caption phrases. Saved messages, speech and audio timing stay intact. Very large display expansions show the original.").size(14),
-            row![field("Pattern",&p.draft.display.pattern,DisplayPattern),field("Replacement",&p.draft.display.replacement,DisplayText)].spacing(8),
-            iced_widget::checkbox(p.draft.show_directions).label("Show [voice directions] in settled replies").on_toggle(|v| Input::Prose(ShowDirections(v))),
-            text("Sent to models").size(18),
-            text("Rewrite prose in instructions, user input, history and summaries on future requests. Tool arguments including speak, results and private reasoning stay intact.").size(14),
-            row![field("Pattern",&p.draft.send.pattern,SendPattern),field("Replacement",&p.draft.send.replacement,SendText)].spacing(8),
-            text("Use Rust regex or /pattern/ims. Matching is global and Unicode. Use $1 and $<name> for captures, $& for the match and $$ for a dollar sign. Lookaround and pattern backreferences are unsupported.").size(14),
-            row![field("Test both rules locally",&p.sample,Sample),button("Try").on_press(Input::Prose(Try))].spacing(8),
-            row![button("Apply to profile").on_press(Input::Prose(Apply)),button("Undo changes").on_press(Input::Prose(Restore)),text(if p.saved==p.draft {"Saved"}else{"Unsaved"})].spacing(12),
-            text(&p.result).size(15)
-        ].spacing(12).padding(5)).height(Fill).into()
+        let rules = column![
+            hint("These rules apply across all presets and conversations in this profile. Clear a pattern to turn off its rule."),
+            section(column![
+                heading("On screen"),
+                hint("Change replies and revealed captions. Saved messages, speech and timing stay intact. Very large replacements fall back to the original text."),
+                row![
+                    field("Pattern", "Regular expression", &p.draft.display.pattern, DisplayPattern),
+                    field("Replacement", "Text or captures", &p.draft.display.replacement, DisplayText)
+                ].spacing(12),
+                checkbox(p.draft.show_directions)
+                    .label("Show [voice directions] in completed replies")
+                    .on_toggle(|v| Input::Prose(ShowDirections(v)))
+            ].spacing(10)),
+            section(column![
+                heading("Sent to models"),
+                hint("Rewrite instructions, user input, history and summaries starting with the next turn. Tool arguments including speak(), results and private reasoning stay intact."),
+                row![
+                    field("Pattern", "Regular expression", &p.draft.send.pattern, SendPattern),
+                    field("Replacement", "Text or captures", &p.draft.send.replacement, SendText)
+                ].spacing(12)
+            ].spacing(10)),
+            section(column![
+                heading("Try both rules locally"),
+                row![
+                    text_input("Sample text", &p.sample)
+                        .on_input(|s| Input::Prose(Sample(s))).on_submit(Input::Prose(Try)),
+                    button("Test rules").on_press(Input::Prose(Try))
+                ].spacing(8).align_y(Center),
+                (!p.result.is_empty()).then(|| text(&p.result).wrapping(Wrapping::WordOrGlyph).color(look::ACCENT)),
+                hint("Use Rust regex or /pattern/ims. Matching is global and Unicode. Use $1 and $<name> for captures, $& for the match and $$ for a dollar sign. Lookaround and pattern backreferences are unsupported.")
+            ].spacing(10))
+        ].spacing(14);
+        let changed = p.saved != p.draft;
+        column![
+            scrollable(rules)
+                .id("settings-panel")
+                .spacing(6)
+                .height(Fill),
+            row![
+                text(if changed { "Unsaved changes" } else { "Saved" })
+                    .width(Fill)
+                    .size(14)
+                    .color(if changed { look::WARN } else { look::MUTED }),
+                button("Undo changes").on_press_maybe(changed.then_some(Input::Prose(Restore))),
+                button("Apply to profile")
+                    .style(look::primary)
+                    .on_press(Input::Prose(Apply))
+            ]
+            .align_y(Center)
+            .spacing(8)
+        ]
+        .spacing(12)
+        .height(Fill)
+        .into()
     }
 }

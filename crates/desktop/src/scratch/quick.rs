@@ -1,4 +1,4 @@
-//! Compact call controls. Editing a model profile stays in Setup.
+//! Compact conversation controls. Edit provider profiles in Model settings.
 //! Selecting an already saved model never edits the active attempt.
 use super::*;
 use crate::host::Series;
@@ -10,6 +10,7 @@ pub enum Control {
     Count(String),
     SetVariable(Id, String, usize),
     Continue(bool),
+    Once,
     Redirect,
     Cancel,
 }
@@ -17,7 +18,7 @@ pub enum Control {
 #[derive(Default)]
 pub(super) struct Quick {
     pub open: bool,
-    count: String,
+    pub(super) count: String,
     pub(super) vars: Vec<(String, VariableValue)>,
 }
 
@@ -52,8 +53,7 @@ impl Scratch {
                 return Ok(());
             }
             SetVariable(rev, name, index) => {
-                let changed =
-                    Error::Invalid("The active preset changed. Reopen the call controls.");
+                let changed = Error::Invalid("The active preset changed. Reopen quick settings.");
                 if !self.quick.open || rev != self.active.plan.revision {
                     return Err(changed);
                 }
@@ -97,6 +97,19 @@ impl Scratch {
                 return Ok(());
             }
             Cancel => None,
+            Once => {
+                if self.mic.is_some()
+                    || self.state.ticket.is_some()
+                    || self.state.series.is_some()
+                    || self.state.replay.is_some()
+                {
+                    return Err(Error::Invalid("Finish the pending reply first"));
+                }
+                Some(Series {
+                    redirect: false,
+                    remaining: 1,
+                })
+            }
             Continue(redirect) => {
                 if self.mic.is_some() {
                     return Err(Error::Invalid("Finish dictating first"));
@@ -128,7 +141,10 @@ impl Scratch {
         }
         use Control::*;
         use Input::{Connection, Quick, Sound};
-        use look::{button, text_input};
+        use iced_wgpu::core::alignment::Vertical::Center;
+        use iced_widget::column;
+        use look::{ACCENT, Icon, MUTED, STRONG, button, glyph, text_input};
+        use settings::Page;
         let choices = self
             .connections
             .list
@@ -136,110 +152,142 @@ impl Scratch {
             .enumerate()
             .map(|(i, c)| {
                 let r = &c.route;
-                Choice(
-                    i,
-                    format!(
-                        "{} · {} · {}",
-                        r.provider,
-                        r.model,
-                        r.endpoint.host_str().unwrap_or("")
-                    ),
-                )
+                Choice(i, connections::Panel::short_label(r))
             })
             .collect::<Vec<_>>();
         let current = choices
             .iter()
             .find(|c| self.connections.list[c.0].route == self.active.plan.route)
             .cloned();
+        let settings = Input::Section(Page::Setup(prompts::Tab::Model));
         let models: Element<'_, Input, Theme, Renderer> = if choices.is_empty() {
-            button("Add model in Setup").on_press(Input::Setup).into()
+            button(text("Set up a model").size(14))
+                .on_press(settings.clone())
+                .into()
         } else {
             pick_list(choices, current, |choice| {
                 Connection(connections::Control::Apply(choice.0))
             })
-            .placeholder("Next turn model")
+            .placeholder("Choose a model")
             .text_size(14)
-            .width(224)
+            .width(Fill)
             .into()
         };
-        let mix = self.sound.mix;
-        let controls = row![
-            models,
-            text(format!("CC  {}", self.size)).size(14),
-            slider(22..=160, self.size, Input::CaptionSize),
-            text(format!("Voice {}%", mix.gain / 10)).size(14),
-            slider(0..=1000, mix.gain as i32, |v| Sound(sound::Control::Level(
-                0, v
-            )))
-            .step(10),
-            text(format!("{:.2}×", mix.tempo as f32 / 1000.)).size(14),
-            slider(500..=2000, mix.tempo as i32, |v| Sound(
-                sound::Control::Level(2, v)
-            ))
-            .step(25),
-            button("Done").on_press(Quick(Toggle))
+        let scripts = self.profile.is_none().then(|| {
+            row![
+                button("Demo A")
+                    .padding([5, 8])
+                    .on_press(Input::Script(false)),
+                button("Demo B")
+                    .padding([5, 8])
+                    .on_press(Input::Script(true)),
+            ]
+            .spacing(4)
+        });
+        let close = look::tooltip(
+            button(glyph(Icon::Close, 16., MUTED))
+                .padding(7)
+                .style(look::ghost)
+                .on_press(Quick(Toggle)),
+            "Close quick settings",
+            true,
+        );
+        let next = row![
+            look::heading("Next turn"),
+            container(models).width(Fill),
+            scripts,
+            (!self.connections.list.is_empty())
+                .then(|| button(text("Models").size(14)).on_press(settings)),
+            button(text("Voice").size(14)).on_press(Input::Section(Page::Voice)),
+            close,
         ]
-        .spacing(9)
-        .align_y(iced_wgpu::core::alignment::Vertical::Center);
+        .align_y(Center)
+        .spacing(8);
+        let mix = self.sound.mix;
+        let value = |name, reading: String| {
+            row![
+                text(name).size(13).width(Fill).color(MUTED),
+                text(reading).size(13).font(STRONG).color(ACCENT)
+            ]
+            .align_y(Center)
+        };
+        let levels = row![
+            column![
+                value("Caption size", self.size.to_string()),
+                slider(22..=160, self.size, Input::CaptionSize)
+            ]
+            .spacing(4)
+            .width(Fill),
+            column![
+                value("Voice level", format!("{}%", mix.gain / 10)),
+                slider(0..=1000, mix.gain as i32, |v| Sound(sound::Control::Level(
+                    0, v
+                )))
+                .step(10)
+            ]
+            .spacing(4)
+            .width(Fill),
+            column![
+                value("Speed", format!("{:.2}×", mix.tempo as f32 / 1000.)),
+                slider(500..=2000, mix.tempo as i32, |v| Sound(
+                    sound::Control::Level(2, v)
+                ))
+                .step(25)
+            ]
+            .spacing(4)
+            .width(Fill),
+        ]
+        .align_y(Center)
+        .spacing(21);
         let series = if let Some(s) = self.state.series {
             row![
                 text(format!(
-                    "{} left  ·  Next  {}",
+                    "{} left   ·   {}",
                     s.remaining,
                     if s.redirect {
-                        "Change direction"
+                        "New direction"
                     } else {
                         "Continue"
                     }
                 ))
-                .size(15)
+                .size(14)
                 .width(Fill),
-                button(if s.redirect {
-                    "Undo change"
-                } else {
-                    "Change direction once"
-                })
+                button(
+                    text(if s.redirect {
+                        "Undo change"
+                    } else {
+                        "Redirect once"
+                    })
+                    .size(14)
+                )
                 .on_press(Quick(Redirect)),
                 button("Edit next").on_press(Input::Recall),
-                button("End series").on_press(Quick(Cancel))
+                button("End").style(look::danger).on_press(Quick(Cancel))
             ]
         } else {
-            let ready =
-                self.state.ticket.is_none() && self.mic.is_none() && self.state.replay.is_none();
+            let ready = self.state.ticket.is_none()
+                && self.mic.is_none()
+                && self.state.replay.is_none()
+                && !self.state.checking_voice;
             row![
-                text("Replies").size(15),
+                text("Replies").size(14),
                 text_input("1", &self.quick.count)
+                    .id("reply-count")
                     .on_input(|v| Quick(Count(v)))
-                    .width(60),
-                button("Continue").on_press_maybe(ready.then_some(Quick(Continue(false)))),
-                button("Change direction first")
+                    .width(53)
+                    .padding([6, 8]),
+                button(text("Continue").size(14))
+                    .on_press_maybe(ready.then_some(Quick(Continue(false)))),
+                button(text("Redirect first").size(14))
                     .on_press_maybe(ready.then_some(Quick(Continue(true)))),
-                text("Sends automatically. May use credits.")
-                    .size(13)
-                    .width(Fill)
+                text("Auto-sends. May use credits.").size(13).color(MUTED)
             ]
         };
-        let mut panel = iced_widget::column![
-            controls,
-            series
-                .push(
-                    button(if self.state.dialogue_held {
-                        "Resume reply"
-                    } else {
-                        "Hold reply"
-                    })
-                    .on_press_maybe(
-                        (self.state.busy() || self.state.dialogue_held)
-                            .then_some(Input::HoldDialogue)
-                    )
-                )
-                .spacing(9)
-                .align_y(iced_wgpu::core::alignment::Vertical::Center)
-        ]
-        .spacing(7);
+        let compact = self.chrome.height() < 650.;
+        let mut panel = column![next, levels].spacing(if compact { 8 } else { 12 });
         if !self.quick.vars.is_empty() {
             let rev = self.active.plan.revision;
-            let mut options = row![].spacing(8);
+            let mut options = row![].spacing(7);
             for (key, var) in &self.quick.vars {
                 let list = var
                     .values()
@@ -253,16 +301,32 @@ impl Scratch {
                         Quick(SetVariable(rev, key.clone(), c.0))
                     })
                     .text_size(14)
-                    .width(205),
+                    .width(220),
                 );
             }
-            panel = panel.push(
-                container(
-                    iced_widget::scrollable(options.wrap()).height(iced_wgpu::core::Length::Shrink),
-                )
-                .max_height(84),
-            );
+            panel = panel.push(options.wrap());
         }
-        Some(panel.into())
+        let hold = (self.state.busy() || self.state.dialogue_held).then(|| {
+            look::tooltip(
+                button(
+                    text(if self.state.dialogue_held {
+                        "Resume reply"
+                    } else {
+                        "Hold reply"
+                    })
+                    .size(14),
+                )
+                .on_press(Input::HoldDialogue),
+                "Hold speech and actions independently of other media",
+                true,
+            )
+        });
+        panel = panel.push(series.push(hold).spacing(8).align_y(Center).wrap());
+        Some(iced_widget::opaque(
+            container(panel)
+                .padding([if compact { 9 } else { 13 }, 16])
+                .width(Fill)
+                .style(look::floating),
+        ))
     }
 }

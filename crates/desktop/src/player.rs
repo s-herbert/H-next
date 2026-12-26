@@ -48,6 +48,9 @@ pub enum Command {
 #[derive(Clone, Default)]
 pub struct State {
     pub labels: Arc<[String]>,
+    // Only filename offsets cross to the UI. The playlist can shorten
+    // repeated folder prefixes without retaining the original paths.
+    pub(crate) title_ranges: Arc<[std::ops::Range<usize>]>,
     pub index: usize,
     pub running: bool,
     pub waiting: bool,

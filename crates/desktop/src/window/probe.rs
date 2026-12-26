@@ -1,6 +1,15 @@
 //! GPU qualification uses the same widget tree and stage as the window.
 //! No swapchain, native window, clipboard, user profile or audio device.
 use super::*;
+use std::sync::{Mutex, MutexGuard};
+
+/// All native fixtures share one physical GPU and Iced font system.
+/// Competing offscreen windows and device-destruction probes can stall
+/// timing-sensitive tests. Serialize only the lifetime of test displays.
+pub(super) fn display_slot() -> MutexGuard<'static, ()> {
+    static SLOT: Mutex<()> = Mutex::new(());
+    SLOT.lock().unwrap_or_else(|poison| poison.into_inner())
+}
 
 pub(crate) struct Display {
     device: wgpu::Device,
@@ -9,6 +18,8 @@ pub(crate) struct Display {
     viewport: Viewport,
     renderer: Renderer,
     submit: u64,
+    // Release after all renderer resources.
+    _slot: MutexGuard<'static, ()>,
 }
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 pub(crate) const PERIOD_NS: u64 = 1_000_000_000 / 60;
@@ -23,6 +34,7 @@ impl Display {
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
     pub fn new(width: u32, height: u32) -> Self {
+        let slot = display_slot();
         let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
         let (device, queue) =
@@ -58,14 +70,15 @@ impl Display {
                     None,
                     Shell::headless(),
                 ),
-                Font::DEFAULT,
-                Pixels(16.),
+                look::FONT,
+                Pixels(15.),
             ),
             device,
             target,
             widgets: Widgets::default(),
             viewport: Viewport::with_physical_size(Size::new(width, height), 1.),
             submit: 0,
+            _slot: slot,
         };
         let s = Scratch::new().unwrap();
         this.paint(&s);
@@ -114,7 +127,10 @@ impl Display {
         // invalidate Iced's weak editor buffer before the screenshot.
         self.widgets.reader.start();
         self.widgets.draw(app, &mut self.renderer, &self.viewport);
-        assert_eq!(self.widgets.focused.0, Some(WidgetId::new("prompt-editor")));
+        assert_eq!(
+            self.widgets.focused.id,
+            Some(WidgetId::new("prompt-editor"))
+        );
         self.renderer.screenshot(&self.viewport, BACKGROUND)
     }
 }
@@ -130,8 +146,8 @@ impl Display {
         )
     }
     pub(crate) fn frame(&mut self, app: &mut Scratch, at: Instant, name: &str) -> Vec<u8> {
-        self.input(app, Event::Window(window::Event::RedrawRequested(at)));
-        self.widgets.draw(app, &mut self.renderer, &self.viewport);
+        self.widgets
+            .frame(app, &mut self.renderer, &self.viewport, at);
         let pixels = self.renderer.screenshot(&self.viewport, BACKGROUND);
         if std::env::var_os("H_NEXT_SAVE_TRACE").is_some() {
             std::fs::write(

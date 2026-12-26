@@ -895,6 +895,13 @@ impl Playback {
     pub fn current(&self) -> Option<Clip> {
         self.line.as_ref().map(|l| l.clip)
     }
+    /// Byte extent of the current sealed speech step, in the same
+    /// coordinates as Cue::at. A streaming prefix has no denominator yet.
+    /// This is a reading position, never a duration or a seek target.
+    pub fn passage_extent(&self) -> Option<usize> {
+        let line = self.line.as_ref()?;
+        (!line.provisional && !line.text.is_empty()).then_some(line.text.len())
+    }
     pub fn progress(&self) -> Option<&Progress> {
         self.line.as_ref().map(|l| &l.progress)
     }

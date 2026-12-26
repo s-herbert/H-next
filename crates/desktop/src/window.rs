@@ -6,7 +6,7 @@ pub(crate) mod probe;
 mod scale;
 mod settings;
 use crate::scratch::settings::Control as Setting;
-use crate::scratch::{Input, Pane, Scratch};
+use crate::scratch::{Input, Pane, Scratch, look};
 use iced_wgpu::core::widget::{Id as WidgetId, Operation as WidgetOperation, operation::Focusable};
 use iced_wgpu::{
     Engine, Renderer,
@@ -35,7 +35,7 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-const BACKGROUND: Color = Color::from_rgb(0.07, 0.08, 0.09);
+const BACKGROUND: Color = look::BASE;
 
 #[derive(Default)]
 struct Widgets {
@@ -43,17 +43,21 @@ struct Widgets {
     page: (h_call::store::Id, Pane),
     call: Cache,
     prompts: Cache,
-    prior: Cache,
+    prior: Option<(Pane, Cache)>,
     navigate: settings::Navigation,
     cursor: mouse::Cursor,
     wheel: f32,
+    lateral: f32,
     ime: ime::Ime,
     pointer: mouse::Interaction,
     reader: crate::scratch::reader::Reader,
     focused: Focused,
 }
 #[derive(Default)]
-struct Focused(Option<WidgetId>);
+struct Focused {
+    id: Option<WidgetId>,
+    panel_y: Option<f32>,
+}
 impl WidgetOperation for Focused {
     fn focusable(
         &mut self,
@@ -62,7 +66,19 @@ impl WidgetOperation for Focused {
         state: &mut dyn Focusable,
     ) {
         if state.is_focused() {
-            self.0 = id.cloned()
+            self.id = id.cloned()
+        }
+    }
+    fn scrollable(
+        &mut self,
+        id: Option<&WidgetId>,
+        _: iced_wgpu::core::Rectangle,
+        _: iced_wgpu::core::Rectangle,
+        translation: iced_wgpu::core::Vector,
+        _: &mut dyn iced_wgpu::core::widget::operation::Scrollable,
+    ) {
+        if id == Some(&WidgetId::new("settings-panel")) {
+            self.panel_y = Some(translation.y);
         }
     }
     fn traverse(&mut self, f: &mut dyn FnMut(&mut dyn WidgetOperation)) {
@@ -75,16 +91,20 @@ impl Widgets {
         if self.page == page {
             return;
         }
+        self.navigate
+            .change(self.page, page, self.focused.panel_y.take());
         let current = std::mem::take(&mut self.cache);
         if self.page.0 != page.0 {
-            self.prior = Cache::default();
+            self.prior = None;
             self.prompts = Cache::default();
             self.call = Cache::default()
         } else if !self.ime.composing {
             match self.page.1 {
                 Pane::Call => self.call = current,
                 Pane::Prompts => self.prompts = current,
-                Pane::Other if page.1 == Pane::Settings => self.prior = current,
+                Pane::Other | Pane::Workspace(_) if page.1 == Pane::Settings => {
+                    self.prior = Some((self.page.1, current))
+                }
                 _ => {}
             }
         }
@@ -97,12 +117,16 @@ impl Widgets {
                 self.prior = prior;
                 Cache::default()
             }
-            Pane::Other if self.page.1 == Pane::Settings => prior,
+            Pane::Other | Pane::Workspace(_) if self.page.1 == Pane::Settings => prior
+                .filter(|(saved, _)| *saved == page.1)
+                .map(|(_, cache)| cache)
+                .unwrap_or_default(),
             _ => Cache::default(),
         };
         self.ime
             .update(iced_wgpu::core::input_method::InputMethod::Disabled);
         self.wheel = 0.;
+        self.lateral = 0.;
         self.page = page;
     }
     fn input(
@@ -113,6 +137,7 @@ impl Widgets {
         clipboard: &mut dyn iced_wgpu::core::Clipboard,
         event: Event,
     ) -> window::RedrawRequest {
+        scratch.viewport(viewport.logical_size());
         self.restore(scratch);
         match &event {
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
@@ -140,6 +165,7 @@ impl Widgets {
         {
             return window::RedrawRequest::Wait;
         }
+        let chrome = scratch.chrome_event(&event, self.ime.composing);
         if scratch.finding_setting()
             && !self.ime.composing
             && let Event::Keyboard(keyboard::Event::KeyPressed {
@@ -186,6 +212,13 @@ impl Widgets {
                 search = scratch.find_focus();
             }
         }
+        let typing = scratch.type_to_write()
+            && !self.ime.composing
+            && matches!(&event,
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: key @ keyboard::Key::Character(_), physical_key, modifiers, ..
+                }) if !modifiers.alt()
+                    && (!modifiers.command() || key.to_latin(*physical_key) == Some('v')));
         let mut messages = vec![];
         let mut ui = UserInterface::build(
             scratch.view(),
@@ -199,6 +232,14 @@ impl Widgets {
             ui.operate(renderer, &mut focusable::focus(Id::new(id)));
             self.cache = ui.into_cache();
             return window::RedrawRequest::NextFrame;
+        }
+        if typing {
+            ui.operate(
+                renderer,
+                &mut iced_wgpu::core::widget::operation::focusable::focus(WidgetId::new(
+                    "composer",
+                )),
+            );
         }
         let (state, statuses) = ui.update(
             std::slice::from_ref(&event),
@@ -229,23 +270,44 @@ impl Widgets {
                 op = next;
             }
         }
+        self.focused = Focused::default();
+        ui.operate(renderer, &mut self.focused);
         self.cache = ui.into_cache();
+        scratch.composer_focus(self.focused.id == Some(WidgetId::new("composer")));
         if statuses.first() == Some(&event::Status::Ignored) && !scratch.editing() {
             match event {
                 Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
-                    self.wheel += match delta {
-                        mouse::ScrollDelta::Lines { y, .. } => y,
-                        mouse::ScrollDelta::Pixels { y, .. } => y / 100.,
+                    let (x, y) = match delta {
+                        mouse::ScrollDelta::Lines { x, y } => (x, y),
+                        mouse::ScrollDelta::Pixels { x, y } => (x / 100., y / 100.),
                     };
-                    if self.wheel.abs() >= 1. {
-                        messages.push(Input::Page(if self.wheel > 0. { -1 } else { 1 }));
+                    // Trackpads send both axes. Charge only the dominant
+                    // axis, otherwise a swipe can also change the pair.
+                    if x.abs() > y.abs() {
                         self.wheel = 0.;
+                        self.lateral += x;
+                        if self.lateral.abs() >= 1. {
+                            messages.push(Input::Swipe(if self.lateral > 0. { -1 } else { 1 }));
+                            self.lateral = 0.;
+                        }
+                    } else {
+                        self.lateral = 0.;
+                        self.wheel += y;
+                        if self.wheel.abs() >= 1. {
+                            messages.push(Input::Page(if self.wheel > 0. { -1 } else { 1 }));
+                            self.wheel = 0.;
+                        }
                     }
                 }
                 Event::Keyboard(keyboard::Event::KeyPressed {
                     key: keyboard::Key::Named(key),
+                    modifiers,
                     ..
-                }) => {
+                }) if !self.ime.composing && modifiers.is_empty()
+                    // Single-line inputs ignore vertical arrows. They must
+                    // not change the next turn's parent behind the field.
+                    && self.focused.id.as_ref().is_none_or(|id| *id == WidgetId::new("composer")) =>
+                {
                     use keyboard::key::Named;
                     match key {
                         Named::ArrowUp => messages.push(Input::Page(-1)),
@@ -268,13 +330,20 @@ impl Widgets {
                 scratch.paste(text);
             } else {
                 let section = Scratch::settings_section(&message);
+                if matches!(message, Input::Search) {
+                    self.navigate.focus = Some(if scratch.search_open() {
+                        "composer"
+                    } else {
+                        "call-search"
+                    });
+                }
                 scratch.update(message);
                 if section.is_some() && !scratch.finding_setting() {
                     self.navigate.section = section;
                 }
             }
         }
-        match state {
+        chrome.min(match state {
             State::Updated {
                 redraw_request,
                 input_method,
@@ -288,9 +357,43 @@ impl Widgets {
                 redraw_request
             }
             State::Outdated => window::RedrawRequest::NextFrame,
-        }
+        })
     }
+    #[cfg(test)]
     fn draw(&mut self, scratch: &Scratch, renderer: &mut Renderer, viewport: &Viewport) {
+        self.draw_at(scratch, renderer, viewport, Instant::now());
+    }
+    fn frame(
+        &mut self,
+        scratch: &mut Scratch,
+        renderer: &mut Renderer,
+        viewport: &Viewport,
+        now: Instant,
+    ) -> window::RedrawRequest {
+        scratch.viewport(viewport.logical_size());
+        let chrome = scratch.chrome_event(
+            &Event::Window(window::Event::RedrawRequested(now)),
+            self.ime.composing,
+        );
+        let (redraw, messages) = self.draw_at(scratch, renderer, viewport, now);
+        for m in messages {
+            scratch.update(m);
+        }
+        scratch.composer_focus(self.focused.id == Some(WidgetId::new("composer")));
+        chrome.min(redraw)
+    }
+
+    // Iced 0.14 stores the button/checkbox status on this widget instance.
+    // Updating one tree and drawing a new tree renders the disabled fallback,
+    // loses hover feedback and shapes every editor twice per video frame.
+    fn draw_at(
+        &mut self,
+        scratch: &Scratch,
+        renderer: &mut Renderer,
+        viewport: &Viewport,
+        now: Instant,
+    ) -> (window::RedrawRequest, Vec<Input>) {
+        scratch.viewport(viewport.logical_size());
         self.restore(scratch);
         let mut ui = UserInterface::build(
             scratch.view(),
@@ -299,20 +402,40 @@ impl Widgets {
             renderer,
         );
         self.navigate.apply(&mut ui, renderer);
-        if self.reader.active {
-            self.focused.0 = None;
-            ui.operate(renderer, &mut self.focused);
-        }
+        let mut messages = vec![];
+        let (state, _) = ui.update(
+            &[Event::Window(window::Event::RedrawRequested(now))],
+            self.cursor,
+            renderer,
+            &mut iced_wgpu::core::clipboard::Null,
+            &mut messages,
+        );
+        let redraw = match state {
+            State::Updated {
+                redraw_request,
+                input_method,
+                mouse_interaction,
+                ..
+            } => {
+                self.ime.update(input_method);
+                self.pointer = mouse_interaction;
+                redraw_request
+            }
+            State::Outdated => window::RedrawRequest::NextFrame,
+        };
+        self.focused = Focused::default();
+        ui.operate(renderer, &mut self.focused);
         ui.draw(
             renderer,
-            &Theme::Dark,
+            &look::THEME,
             &renderer::Style {
-                text_color: Color::WHITE,
+                text_color: look::INK,
             },
             self.cursor,
         );
         self.cache = ui.into_cache();
         self.ime.draw(renderer, viewport.logical_size());
+        (redraw, messages)
     }
 }
 
@@ -320,6 +443,7 @@ impl Widgets {
 #[test]
 #[ignore = "offscreen GPU test, no OS window or clipboard"]
 fn offscreen_setup_click() {
+    let _slot = probe::display_slot();
     let instance = wgpu::Instance::default();
     let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
     let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
@@ -331,7 +455,7 @@ fn offscreen_setup_click() {
         None,
         Shell::headless(),
     );
-    let mut renderer = Renderer::new(engine, Font::DEFAULT, Pixels(16.));
+    let mut renderer = Renderer::new(engine, look::FONT, Pixels(15.));
     let view = Viewport::with_physical_size(Size::new(1040, 720), 1.);
     let mut widgets = Widgets::default();
     let mut scratch = Scratch::new().unwrap();
@@ -382,7 +506,7 @@ fn offscreen_setup_click() {
     let at = conversion::window_event(
         WindowEvent::CursorMoved {
             device_id: iced_winit::winit::event::DeviceId::dummy(),
-            position: iced_winit::winit::dpi::PhysicalPosition::new(1372.5, 61.5),
+            position: iced_winit::winit::dpi::PhysicalPosition::new(1501.5, 55.5),
         },
         scaled.scale_factor(),
         ModifiersState::empty(),
@@ -461,6 +585,18 @@ fn offscreen_setup_click() {
             repeat: false,
         })
     };
+    // Pasting on the bare stage should work as naturally as typing.
+    // Never touch the system clipboard, including for this first paste.
+    clipboard.0 = Some("Pasted from the stage".into());
+    widgets.input(
+        &mut scratch,
+        &mut renderer,
+        &small,
+        &mut clipboard,
+        key("v", Code::KeyV, Modifiers::CTRL),
+    );
+    assert_eq!(scratch.composed(), "Pasted from the stage");
+    scratch.update(Input::Compose(String::new()));
     let send_key = |mods| named(Named::Enter, Code::Enter, mods);
     let paint = || Event::Window(window::Event::RedrawRequested(Instant::now()));
     for e in [
@@ -486,9 +622,9 @@ fn offscreen_setup_click() {
             .as_chunks::<820>()
             .0
             .iter()
-            .skip(427)
-            .take(65)
-            .any(|row| row[112..180]
+            .skip(456)
+            .take(42)
+            .any(|row| row[96..170]
                 .iter()
                 .any(|rgb| rgb[1] > 170 && rgb[1] - rgb[0].min(rgb[1]) > 40)),
         "visible preedit text"
@@ -653,6 +789,21 @@ fn offscreen_setup_click() {
         &mut renderer,
     );
     settings::assert_visible(&mut ui, &mut renderer, "playback");
+    widgets.cache = ui.into_cache();
+    let scroll = widgets.focused.panel_y.unwrap();
+    assert!(scroll > 0.);
+    scratch.update(Input::ReturnToStage);
+    widgets.draw(&scratch, &mut renderer, &small);
+    scratch.update(Input::Section(crate::scratch::settings::Page::Voice));
+    widgets.draw(&scratch, &mut renderer, &small);
+    assert!((scroll - widgets.focused.panel_y.unwrap()).abs() < 1.);
+    let mut ui = UserInterface::build(
+        scratch.view(),
+        small.logical_size(),
+        std::mem::take(&mut widgets.cache),
+        &mut renderer,
+    );
+    settings::assert_visible(&mut ui, &mut renderer, "playback");
     drop(ui);
     assert_eq!(scratch.prompt_text(), "🌊 hello שלום ".repeat(600));
     assert_eq!(scratch.composed(), "q👍");
@@ -700,7 +851,7 @@ impl Gpu {
             None,
             Shell::headless(),
         );
-        let renderer = Renderer::new(engine, Font::DEFAULT, Pixels(16.));
+        let renderer = Renderer::new(engine, look::FONT, Pixels(15.));
         if fault.failed() {
             return Err("graphics device lost at startup".into());
         }
@@ -871,24 +1022,6 @@ impl Desktop {
             return Err("graphics device lost".into());
         }
         let now = Instant::now();
-        let redraw = self.widgets.input(
-            app,
-            &mut gpu.renderer,
-            &self.view,
-            &mut self.clipboard,
-            Event::Window(window::Event::RedrawRequested(now)),
-        );
-        self.widgets
-            .ime
-            .sync(&self.window, self.view.scale_factor());
-        if let Some(icon) = conversion::mouse_interaction(self.widgets.pointer) {
-            self.window.set_cursor(icon)
-        }
-        self.wake = match redraw {
-            window::RedrawRequest::NextFrame => Some(now),
-            window::RedrawRequest::At(t) => Some(t),
-            window::RedrawRequest::Wait => None,
-        };
         let output = match gpu.surface.get_current_texture() {
             Ok(frame) => frame,
             Err(wgpu::SurfaceError::Outdated) => {
@@ -903,7 +1036,9 @@ impl Desktop {
         };
         let acquired = Instant::now();
         app.refresh_stage();
-        self.widgets.draw(app, &mut gpu.renderer, &self.view);
+        let redraw = self
+            .widgets
+            .frame(app, &mut gpu.renderer, &self.view, acquired);
         let target = output.texture.create_view(&Default::default());
         gpu.renderer
             .present(Some(BACKGROUND), gpu.config.format, &target, &self.view);
@@ -913,6 +1048,18 @@ impl Desktop {
             return Err("graphics device lost during submission".into());
         }
         app.caption_drawn(acquired.elapsed().as_nanos() as u64, self.refresh);
+        self.widgets
+            .ime
+            .sync(&self.window, self.view.scale_factor());
+        self.window.set_cursor_visible(app.cursor_visible());
+        if let Some(icon) = conversion::mouse_interaction(self.widgets.pointer) {
+            self.window.set_cursor(icon)
+        }
+        self.wake = match redraw {
+            window::RedrawRequest::NextFrame => Some(now),
+            window::RedrawRequest::At(t) => Some(t),
+            window::RedrawRequest::Wait => None,
+        };
         self.read(app);
         // The next FIFO refresh is an estimate. Keep it separate from
         // measured CPU submission and from the speech delivery clock.
@@ -928,7 +1075,7 @@ impl Desktop {
             self.access.update_if_active(|| {
                 self.widgets
                     .reader
-                    .tree(app, self.widgets.focused.0.as_ref())
+                    .tree(app, self.widgets.focused.id.as_ref())
             });
         }
     }
@@ -1059,7 +1206,7 @@ impl ApplicationHandler<accesskit_winit::Event> for App {
                     }
                     Key::Named(NamedKey::Pause) => self.scratch.update(Input::Pause),
                     Key::Named(NamedKey::Escape) if !d.widgets.ime.composing => {
-                        self.scratch.update(Input::Stop)
+                        self.scratch.escape()
                     }
                     _ => (),
                 }

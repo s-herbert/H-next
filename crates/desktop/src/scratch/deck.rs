@@ -96,17 +96,17 @@ struct Content<'a> {
     mode: LayoutMode,
     call: Id,
     reply: Id,
-    user: &'a str,
     answer: &'a Arc<str>,
-    label: &'a str,
     hits: &'a [Range<usize>],
-    swipe: Option<(usize, usize)>,
 }
 
 struct Deck<'a> {
     page: Content<'a>,
     reduced: bool,
     movement: Option<Move>,
+    thumb_visible: bool,
+    alternatives: bool,
+    page_keys: bool,
 }
 
 impl Scratch {
@@ -119,14 +119,14 @@ impl Scratch {
                 mode: LayoutMode::Report,
                 call: self.active.call,
                 reply: 0,
-                user: "",
                 answer: &self.active.preview,
-                label: "",
                 hits: &[],
-                swipe: None,
             },
             reduced: self.reduced,
             movement: None,
+            thumb_visible: true,
+            alternatives: false,
+            page_keys: true,
         })
     }
 
@@ -137,19 +137,22 @@ impl Scratch {
                 mode: LayoutMode::Reply,
                 call: self.active.call,
                 reply,
-                user: &card.user,
                 answer: self.projection(),
-                label: &card.label,
                 hits: if self.active.hit == Some(reply) {
                     &card.hits
                 } else {
                     &[]
                 },
-                swipe: (card.alternatives.len() > 1)
-                    .then_some((card.position + 1, card.alternatives.len())),
             },
             reduced: self.reduced,
             movement: card.movement,
+            thumb_visible: self.cursor_visible(),
+            alternatives: !self.editing() && card.alternatives.len() > 1 && !self.running(),
+            page_keys: !self.editing()
+                && !self.chrome.composing
+                && !self.chrome.search
+                && !self.quick.open
+                && (!self.chrome.focus_composer || self.active.composer.content.is_empty()),
         })
     }
 }
@@ -175,7 +178,7 @@ impl Line {
             bounds: Size::new(width, f32::INFINITY),
             size: Pixels(size),
             line_height: text::LineHeight::Relative(1.42),
-            font: Font::DEFAULT,
+            font: super::look::FONT,
             align_x: mode.alignment(),
             align_y: alignment::Vertical::Top,
             shaping: text::Shaping::Advanced,
@@ -226,14 +229,9 @@ struct Page {
     mode: LayoutMode,
     call: Id,
     reply: Id,
-    user: String,
     answer: Arc<str>,
-    label: String,
     hits: Vec<Range<usize>>,
-    swipe: Option<(usize, usize)>,
-    lines: Vec<Line>,
     body: flow::Flow,
-    footer: Option<Line>,
     bounds: Size,
     height: f32,
     y: f32,
@@ -244,14 +242,9 @@ impl Page {
             mode: copy.mode,
             call: copy.call,
             reply: copy.reply,
-            user: copy.user.to_owned(),
             answer: copy.answer.to_owned(),
-            label: copy.label.to_owned(),
             hits: copy.hits.to_owned(),
-            swipe: copy.swipe,
-            lines: vec![],
             body: Default::default(),
-            footer: None,
             bounds: size,
             height: 0.,
             y: 0.,
@@ -264,11 +257,8 @@ impl Page {
             mode: self.mode,
             call: self.call,
             reply: self.reply,
-            user: &self.user,
             answer: &self.answer,
-            label: &self.label,
             hits: &self.hits,
-            swipe: self.swipe,
         }
     }
     fn max(&self) -> f32 {
@@ -285,31 +275,7 @@ impl Page {
             LayoutMode::Reply => (size.width - 36.).clamp(1., 980.),
             LayoutMode::Report => (size.width - 22.).max(1.),
         };
-        let muted = Color::from_rgb(0.68, 0.77, 0.79);
-        let mut top = 6.;
-        self.lines.clear();
-        let mut add = |s: &str, font, color, hits: &[Range<usize>]| {
-            if s.is_empty() {
-                return;
-            }
-            let line = Line::new(s, width, font, top, color, hits, self.mode);
-            top += line.glyphs.min_height() + 13.;
-            self.lines.push(line);
-        };
-        add(&self.user, 16., muted, &[]);
-        if let Some((i, n)) = self.swipe {
-            add(&format!("{i} / {n}"), 14., muted, &[]);
-        }
-        self.footer = (!self.label.is_empty())
-            .then(|| Line::new(&self.label, width, 14., 0., muted, &[], self.mode));
-        let gap = if self.answer.is_empty() { 0. } else { 13. };
-        let tail = gap
-            + self
-                .footer
-                .as_ref()
-                .map_or(0., |l| l.glyphs.min_height() + 13.)
-            - 7.;
-        self.body.reset(&self.answer, width, top, tail, self.mode);
+        self.body.reset(&self.answer, width, 5., 5., self.mode);
         self.height = self.body.height().max(0.);
         self.scroll(ratio * self.max(), find);
     }
@@ -318,9 +284,6 @@ impl Page {
             .body
             .reveal(&self.answer, &self.hits, self.bounds, y, find);
         self.height = self.body.height().max(0.);
-        if let Some(footer) = &mut self.footer {
-            footer.top = self.body.bottom() + if self.answer.is_empty() { 0. } else { 13. };
-        }
     }
     fn bar(&self, bounds: Rectangle) -> Rectangle {
         let h = (bounds.height * bounds.height / self.height.max(1.))
@@ -354,12 +317,7 @@ impl Page {
             };
         let clip = bounds * transform.inverse();
         renderer.with_transformation(transform, |r| {
-            for line in self
-                .lines
-                .iter()
-                .chain(self.body.lines())
-                .chain(&self.footer)
-            {
+            for line in self.body.lines() {
                 let x = match self.mode {
                     LayoutMode::Reply => center.x - line.glyphs.min_width() / 2.,
                     LayoutMode::Report => bounds.x + 4.,
@@ -396,6 +354,7 @@ struct State {
     page: Option<Page>,
     outgoing: Option<Exit>,
     drag: Option<(f32, Instant)>,
+    swipe_start: Option<Point>,
     thumb: Option<f32>,
     velocity: f32,
     frame: Option<Instant>,
@@ -431,6 +390,7 @@ impl State {
             return;
         }
         self.drag = None;
+        self.swipe_start = None;
         self.thumb = None;
         self.velocity = 0.;
         self.frame = None;
@@ -522,7 +482,7 @@ impl Widget<Input, Theme, Renderer> for Deck<'_> {
             } else {
                 page.draw(r, bounds, Pose::REST);
             }
-            if page.max() > 0. {
+            if self.thumb_visible && page.max() > 0. {
                 let bar = page.bar(bounds);
                 r.fill_quad(
                     renderer::Quad {
@@ -560,14 +520,14 @@ impl Widget<Input, Theme, Renderer> for Deck<'_> {
                 key: keyboard::Key::Named(key),
                 modifiers,
                 ..
-            }) if page.mode == LayoutMode::Report && modifiers.is_empty() => {
+            }) if self.page_keys && modifiers.is_empty() => {
                 use keyboard::key::Named;
                 let delta = (bounds.height - 38.).max(1.);
                 let y = match key {
                     Named::PageUp => page.y - delta,
                     Named::PageDown => page.y + delta,
-                    Named::Home => 0.,
-                    Named::End => limit,
+                    Named::Home if page.mode == LayoutMode::Report => 0.,
+                    Named::End if page.mode == LayoutMode::Report => limit,
                     _ => return,
                 };
                 state.velocity = 0.;
@@ -575,6 +535,11 @@ impl Widget<Input, Theme, Renderer> for Deck<'_> {
             }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) if cursor.is_over(bounds) => {
                 let dy = match delta {
+                    mouse::ScrollDelta::Lines { x, y } | mouse::ScrollDelta::Pixels { x, y }
+                        if self.page.mode == LayoutMode::Reply && x.abs() > y.abs() =>
+                    {
+                        return;
+                    }
                     mouse::ScrollDelta::Lines { y, .. } => -44. * y,
                     mouse::ScrollDelta::Pixels { y, .. } => -*y,
                 };
@@ -585,12 +550,14 @@ impl Widget<Input, Theme, Renderer> for Deck<'_> {
                 } // At the edge, pass the notch to pair navigation.
                 page.scroll(next, false);
             }
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if limit > 0. => {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                if limit > 0. || self.alternatives =>
+            {
                 let Some(p) = cursor.position_over(bounds) else {
                     return;
                 };
                 let bar = page.bar(bounds);
-                if p.x >= bar.x - 9. {
+                if limit > 0. && p.x >= bar.x - 9. {
                     let offset = if (bar.y..=bar.y + bar.height).contains(&p.y) {
                         p.y - bar.y
                     } else {
@@ -599,6 +566,7 @@ impl Widget<Input, Theme, Renderer> for Deck<'_> {
                     page.drag_thumb(bounds, p.y, offset);
                     state.thumb = Some(offset);
                 } else {
+                    state.swipe_start = self.alternatives.then_some(p);
                     state.drag = Some((p.y, Instant::now()));
                 }
                 state.velocity = 0.;
@@ -609,6 +577,15 @@ impl Widget<Input, Theme, Renderer> for Deck<'_> {
             Event::Mouse(mouse::Event::CursorMoved { position }) if state.drag.is_some() => {
                 let now = Instant::now();
                 let (prev, last) = state.drag.replace((position.y, now)).unwrap();
+                // Horizontal drags change alternatives only on release.
+                // Once a long reply is scrolling, lock to the vertical axis.
+                if let Some(start) = state.swipe_start {
+                    let delta = *position - start;
+                    if delta.y.abs() < 8. || delta.x.abs() > delta.y.abs() * 1.35 {
+                        return;
+                    }
+                    state.swipe_start = None;
+                }
                 let dy = prev - position.y;
                 page.scroll(page.y + dy, false);
                 if !self.reduced {
@@ -620,6 +597,15 @@ impl Widget<Input, Theme, Renderer> for Deck<'_> {
                 if state.drag.is_some() || state.thumb.is_some() =>
             {
                 state.thumb = None;
+                if let Some(start) = state.swipe_start.take()
+                    && self.alternatives
+                    && let Some(point) = cursor.position()
+                {
+                    let delta = point - start;
+                    if delta.x.abs() > 58. && delta.x.abs() > delta.y.abs() * 1.35 {
+                        shell.publish(Input::Swipe(if delta.x < 0. { 1 } else { -1 }));
+                    }
+                }
                 if let Some((_, last)) = state.drag.take()
                     && last.elapsed().as_millis() > 100
                 {
@@ -629,6 +615,7 @@ impl Widget<Input, Theme, Renderer> for Deck<'_> {
             }
             Event::Window(window::Event::Unfocused) | Event::Mouse(mouse::Event::CursorLeft) => {
                 state.drag = None;
+                state.swipe_start = None;
                 state.thumb = None;
                 state.velocity = 0.;
                 return;
@@ -677,14 +664,14 @@ mod tests {
                 mode: LayoutMode::Report,
                 call: 2,
                 reply: 0,
-                user: "",
                 answer: &content,
-                label: "",
                 hits: &[],
-                swipe: None,
             },
             reduced: true,
             movement: None,
+            thumb_visible: true,
+            alternatives: false,
+            page_keys: true,
         };
         let mut state = State::default();
         state.layout(&d, size);

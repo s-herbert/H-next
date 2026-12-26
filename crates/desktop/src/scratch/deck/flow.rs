@@ -110,6 +110,7 @@ impl Flow {
         self.width = width;
         self.mode = mode;
         self.font = match mode {
+            LayoutMode::Reply if width < 300. => (width / 14.).clamp(16., 21.),
             LayoutMode::Reply => (width / 33.).clamp(21., 29.),
             LayoutMode::Report => 16.,
         };

@@ -8,17 +8,18 @@ use iced_wgpu::{
     Renderer,
     core::{Element, Length::Fill, Theme},
 };
-use iced_widget::{button, column, container, row, scrollable, text, text_editor, text_input};
+use iced_widget::{container, row, scrollable, text, text_editor};
 
 #[cfg(test)]
 use std::time::Instant;
+mod chrome;
 mod composer;
 mod connections;
 mod deck;
 pub(crate) mod files;
 mod find;
 mod inspection;
-mod look;
+pub(crate) mod look;
 mod map;
 #[cfg(feature = "media")]
 mod media;
@@ -33,8 +34,10 @@ pub(crate) mod reader;
 mod review;
 pub(crate) mod settings;
 mod sound;
+mod stage;
 #[cfg(test)]
 mod tests;
+mod workspace;
 use review::{Action, Target};
 
 #[derive(Debug, Clone)]
@@ -53,6 +56,12 @@ pub enum Input {
     Sound(sound::Control),
     Settings(settings::Control),
     Focus,
+    Section(settings::Page),
+    ReturnToStage,
+    Search,
+    PanelScroll,
+    ToggleHidden(Id),
+    DeleteReply(Id),
     CaptionSize(i32),
     Gesture(placement::Gesture),
     Motion(bool),
@@ -120,6 +129,7 @@ fn preview_input(body: &str, query: Option<&str>) -> Result<(String, Option<Stri
 }
 #[derive(Default)]
 struct Card {
+    hidden: bool,
     cached: bool,
     probe: Option<crate::voice::CacheProbe>,
     user: String,
@@ -153,6 +163,7 @@ pub(crate) enum Pane {
     Settings,
     #[default]
     Other,
+    Workspace(settings::Page),
 }
 
 pub struct Scratch {
@@ -176,7 +187,7 @@ pub struct Scratch {
     parked: std::collections::BTreeMap<Id, profile::Parked>,
     state: Snapshot,
     quick: quick::Quick,
-    focus: bool,
+    chrome: chrome::Chrome,
     placement: placement::Placement,
     size: i32,
     reduced: bool,
@@ -219,7 +230,7 @@ fn document(s: &str, history_first: bool) -> Preset {
         ),
         Block::new(
             2,
-            "Call",
+            "Conversation",
             Kind::History {
                 welcome: String::new(),
             },
@@ -289,6 +300,8 @@ impl Scratch {
                 return (self.active.call, Pane::Other);
             }
             Pane::Prompts
+        } else if let Some(page) = self.workspace_page() {
+            Pane::Workspace(page)
         } else {
             Pane::Other
         };
@@ -327,6 +340,7 @@ impl Scratch {
         self.plugins.open = false;
         self.map = None;
         self.placement = Default::default();
+        self.chrome.reset();
         self.settings = None;
         self.quick = Default::default();
         self.files = Default::default();
@@ -384,6 +398,7 @@ impl Scratch {
         self.load_call()
     }
     fn load_call(&mut self) -> Result<()> {
+        self.connections.start(&self.active.plan.route);
         self.remember()?;
         if self.active.setup {
             self.refresh_prompts(false)?;
@@ -486,12 +501,10 @@ impl Scratch {
                     (hit == Some(id)).then_some(query.as_str()),
                 )?;
             }
+            let message = h.db.message(pair.assistant)?;
             let (answer, probe) = match pending {
                 Some(text) => (text.to_string(), None),
-                None => (
-                    h.db.message(pair.assistant)?.text,
-                    h.cache_probe(pair.assistant),
-                ),
+                None => (message.text, h.cache_probe(pair.assistant)),
             };
             let alternatives = h.db.swipes(pair.assistant)?;
             let position = alternatives
@@ -508,6 +521,7 @@ impl Scratch {
                     })
                     .unwrap_or_default();
             Ok(Card {
+                hidden: message.hidden,
                 probe,
                 answer,
                 label,
@@ -562,6 +576,12 @@ impl Scratch {
             Ok(())
         });
     }
+    fn can_stop_voice(&self) -> bool {
+        self.state.speaking
+            && self.state.active.is_some()
+            && self.state.replay.is_none()
+            && !self.state.checking_voice
+    }
     pub fn queued(&self) -> bool {
         self.state.ticket.is_some()
     }
@@ -600,6 +620,14 @@ impl Scratch {
             && self.staged_count() == 0
         {
             return Ok(());
+        }
+        if expected.is_none() && self.active.plan.route.provider == "unconfigured" {
+            // Choosing a first destination must not send an existing draft
+            // or attachment. Sending again is a separate user action.
+            self.open_page(settings::Page::Setup(prompts::Tab::Model))?;
+            return Err(Error::Invalid(
+                "Choose a model, then send when you’re ready.",
+            ));
         }
         let files = if ticket.is_none() && matches!(source, Source::Selected) {
             self.active.files.clone()
@@ -793,7 +821,31 @@ impl Scratch {
         }
     }
     fn handle(&mut self, input: Input) -> Result<()> {
+        let result = self.apply(input);
+        // The recording indicator and Cancel live on the stage. No path
+        // to an editor, inspector or dialog may leave the mic hidden.
+        if self.mic.is_some() && self.editing() {
+            self.cancel_mic();
+        }
+        result
+    }
+    fn apply(&mut self, input: Input) -> Result<()> {
         use Input::*;
+        match input {
+            Section(page) => return self.open_page(page),
+            ReturnToStage => return self.dismiss_workspace(),
+            // Transport belongs to the experience. File work, search and
+            // other open panels may take focus but never swallow it.
+            Pause => {
+                self.db.run(|h| h.pause())?;
+                return self.poll();
+            }
+            Skip => {
+                self.db.run(|h| h.skip())?;
+                return self.poll();
+            }
+            _ => (),
+        }
         if let Settings(control) = input {
             return self.settings(control);
         }
@@ -805,7 +857,7 @@ impl Scratch {
                         return Ok(());
                     }
                 }
-                Pause | Plugin(plugins::Control::Off(_)) => (),
+                Plugin(plugins::Control::Off(_)) => (),
                 _ => return Ok(()),
             }
         }
@@ -834,13 +886,15 @@ impl Scratch {
             self.forget_find();
         }
         #[cfg(feature = "media")]
-        if matches!(input, Media(_)) {
+        if matches!(input, Media(_)) && !matches!(input, Media(media::Control::HoverPlaylist(_))) {
             self.forget_find();
         }
         if matches!(
             input,
             CancelMic
                 | Stop
+                | Inspect
+                | DeleteReply(_)
                 | NewCall
                 | Switch
                 | Setup
@@ -857,13 +911,13 @@ impl Scratch {
         if let Navigate(action) = input {
             return self.navigate(action);
         }
-        if self.map.is_some() && !matches!(input, Pause) {
+        if self.map.is_some() {
             if matches!(input, Stop) {
                 self.map = None
             }
             return Ok(());
         }
-        if self.plugins.open && !matches!(input, Stop | Pause) {
+        if self.plugins.open && !matches!(input, Stop) {
             return Ok(());
         }
         if matches!(input, Dictate) && !self.editing() {
@@ -890,7 +944,13 @@ impl Scratch {
                 && (!self.state.busy()
                     || matches!(
                         action,
-                        files::Action::Choose(crate::files::Kind::Attachment)
+                        // Local fields and list navigation may stay live.
+                        // Loading or mutating a conversation still waits.
+                        files::Action::Title(_)
+                            | files::Action::Search(_)
+                            | files::Action::Manage
+                            | files::Action::Page(_)
+                            | files::Action::Choose(crate::files::Kind::Attachment)
                             | files::Action::Drop(_)
                             | files::Action::Picture(_)
                             | files::Action::Clipboard(_)
@@ -913,7 +973,7 @@ impl Scratch {
                 return Ok(());
             }
         }
-        if self.files.open {
+        if self.files.open && !matches!(input, NewCall) {
             if matches!(input, Stop | Setup) {
                 self.files = files::Files::default();
             }
@@ -946,7 +1006,28 @@ impl Scratch {
             self.clear_hit();
         }
         match input {
-            Focus => self.focus = !self.focus,
+            Focus => self.chrome.hide(),
+            Search => self.toggle_search(),
+            ToggleHidden(id) if !self.editing() && !self.running() && self.shown() == Some(id) => {
+                self.forget_find();
+                let hidden = !self.active.card.hidden;
+                self.db.run(move |h| {
+                    h.check_reply_saved(id)?;
+                    h.db.hide(id, hidden)
+                })?;
+                self.active.card.hidden = hidden;
+                self.active.status = if hidden {
+                    "Reply excluded from model context"
+                } else {
+                    "Reply included in model context"
+                }
+                .into();
+            }
+            DeleteReply(id) if !self.editing() && !self.running() && self.shown() == Some(id) => {
+                self.forget_find();
+                self.request_reply_delete(id)?;
+                self.files.open = true;
+            }
             Quick(op) => self.quick(op)?,
             Gesture(g) => self.placement.handle(g, self.state.motion, self.reduced),
             CaptionSize(s) => {
@@ -991,10 +1072,6 @@ impl Scratch {
                     self.poll()?;
                 }
             }
-            Pause => {
-                self.db.run(|h| h.pause())?;
-                self.poll()?;
-            }
             HoldDialogue => {
                 self.db.run(|h| h.hold_dialogue())?;
                 self.poll()?;
@@ -1012,10 +1089,6 @@ impl Scratch {
                     self.db.run(move |h| h.toggle(assistant, cached))?;
                     self.poll()?;
                 }
-            }
-            Skip => {
-                self.db.run(|h| h.skip())?;
-                self.poll()?;
             }
             Inspect => {
                 if let Some(&Pair { assistant, .. }) = self.active.deck.get(self.active.index) {
@@ -1186,515 +1259,10 @@ impl Scratch {
     }
 
     pub fn view(&self) -> Element<'_, Input, Theme, Renderer> {
-        use Input::*;
-        use look::{button, text_input};
-        if let Some(search) = &self.settings {
-            return search.view(&self.state);
-        }
-        if self.plugins.open {
-            return self.plugin_view();
-        }
-        let stop_signal = || {
-            (self.state.plugin.busy || self.state.plugin.audible).then(|| {
-                button("Stop signal")
-                    .on_press(Plugin(plugins::Control::Off(self.state.plugin.activation)))
-            })
-        };
-        if let Some(m) = &self.map {
-            return container(
-                column![
-                    m.view(),
-                    row![
-                        text(self.panel_status()).size(15).width(Fill),
-                        stop_signal()
-                    ]
-                    .spacing(8)
-                ]
-                .spacing(10),
-            )
-            .padding(18)
-            .into();
-        }
-        let idle = !self.running();
-        let send = if self.queued() {
-            "Steer"
-        } else if self.state.active.is_some() {
-            "Queue"
+        if self.editing() {
+            self.workspace()
         } else {
-            "Send"
-        };
-        #[cfg(feature = "media")]
-        if self.media.open {
-            return container(
-                column![
-                    row![
-                        text("H-next   /   Player").width(Fill),
-                        stop_signal(),
-                        button(if self.state.paused {
-                            "Resume all"
-                        } else {
-                            "Pause all"
-                        })
-                        .on_press(Pause),
-                        button("Stop turn").on_press_maybe(self.state.active.map(|_| Stop)),
-                        button("Back to call").on_press(Media(media::Control::Panel))
-                    ]
-                    .spacing(8),
-                    self.media_view(),
-                    text(self.panel_status()).size(15)
-                ]
-                .height(Fill)
-                .spacing(12),
-            )
-            .padding(18)
-            .into();
+            self.stage()
         }
-        let head: Element<'_, Input, Theme, Renderer> = if self.files.open || self.files.running() {
-            row![
-                text("H-next   /   Files").width(Fill),
-                stop_signal(),
-                button("Stop").on_press_maybe(self.state.active.map(|_| Stop))
-            ]
-            .into()
-        } else if self.active.review.is_some() {
-            row![
-                text(format!("Call {}   ·   Review", self.active.call)).width(Fill),
-                stop_signal(),
-                button("Back").on_press(Review(Action::Cancel))
-            ]
-            .into()
-        } else {
-            row![
-                text(format!(
-                    "H-next   /   {}",
-                    self.active.title.chars().take(28).collect::<String>()
-                ))
-                .width(Fill),
-                button(
-                    text(format!(
-                        "{}  ·  {}{}  ⌄",
-                        self.active
-                            .plan
-                            .route
-                            .provider
-                            .chars()
-                            .take(14)
-                            .collect::<String>(),
-                        self.active
-                            .plan
-                            .route
-                            .model
-                            .chars()
-                            .take(22)
-                            .collect::<String>(),
-                        if self.text_only() {
-                            "  ·  Text only"
-                        } else {
-                            ""
-                        }
-                    ))
-                    .size(14)
-                )
-                .on_press_maybe(
-                    (!self.active.setup && !self.sound.open)
-                        .then_some(Quick(quick::Control::Toggle))
-                ),
-                (self.state.dialogue_held && !self.quick.open)
-                    .then(|| button("Resume reply").on_press(HoldDialogue)),
-                stop_signal(),
-                button(if self.sound.open { "Done" } else { "Voice" })
-                    .on_press(Sound(sound::Control::Open)),
-                self.profile
-                    .is_none()
-                    .then(|| button("A").on_press(Script(false))),
-                self.profile
-                    .is_none()
-                    .then(|| button("B").on_press(Script(true))),
-                button(if self.active.setup {
-                    "Back to call"
-                } else {
-                    "Setup"
-                })
-                .on_press(Setup),
-                button("Stop").on_press_maybe(self.state.active.map(|_| Stop))
-            ]
-            .spacing(10)
-            .into()
-        };
-        let panel: Element<'_, Input, Theme, Renderer> = if self.files.open || self.files.running()
-        {
-            self.files
-                .view(self.active.call, self.active.parent, self.profile.as_ref())
-        } else if let Some(r) = &self.active.review {
-            r.view(
-                self.active.parent.is_some(),
-                (!matches!(
-                    self.active.plan.route.provider.as_str(),
-                    "script" | "unconfigured"
-                ))
-                .then_some(&self.active.plan.route.model),
-            )
-        } else if self.sound.open {
-            self.sound.view(idle, self.size, self.reduced, &self.state)
-        } else if self.active.setup {
-            self.setup_view()
-        } else {
-            let here = self
-                .active
-                .deck
-                .get(self.active.index)
-                .map(|pair| pair.assistant);
-            let live = here.is_some() && here == self.state.presenting();
-            let current = here.is_some() && self.state.active.is_some() && here == self.state.reply;
-            let stage: Element<'_, Input, Theme, Renderer> = if live && !self.state.caption_hidden {
-                let mut screen = h_stage::Scene {
-                    size: self.size as f32,
-                    reduced: self.reduced,
-                    seconds: self.state.motion,
-                    generation: self
-                        .state
-                        .active
-                        .filter(|_| self.state.replay.is_none())
-                        .map_or(self.state.voice_epoch, |(_, request)| request as u64),
-                    ..Default::default()
-                };
-                #[cfg(feature = "media")]
-                self.state.media.paint(&mut screen);
-                self.state
-                    .prepare_glyphs(&mut screen, self.prose.display.as_ref());
-                if let Some(c) = &self.state.cue {
-                    let c = h_call::rewrite::caption(self.prose.display.as_ref(), c);
-                    screen.text = c.text.clone();
-                    screen.accent_from = c.accent_from;
-                    screen.onsets = c.onsets.clone();
-                    // Consecutive speak() calls can start with exactly
-                    // the same word at offset zero.
-                    let index = self.state.clip.map_or(0, |clip| clip.index as u64);
-                    screen.word = (index << 48) | c.at as u64;
-                    screen.progress = c.fraction;
-                    screen.duration = c.duration;
-                    screen.elapsed = c.elapsed;
-                    screen.past_end = c.past_end;
-                }
-                column![
-                    text(&self.active.card.user).size(16),
-                    self.placement.view(screen)
-                ]
-                .spacing(10)
-                .height(Fill)
-                .into()
-            } else if current && !live {
-                column![
-                    text(&self.active.card.user).size(16),
-                    text("Waiting for replay to finish").size(18)
-                ]
-                .spacing(10)
-                .height(Fill)
-                .into()
-            } else if self.active.deck.is_empty() && self.active.card.anchor.is_some() {
-                container(text("No reply to this input yet").size(21))
-                    .center(Fill)
-                    .into()
-            } else if self.active.deck.is_empty() {
-                container(
-                    column![
-                        text("Start a call").size(32),
-                        text(if self.profile.is_none() {
-                            "A and B are offline scripts. Choose a model in Setup for live replies."
-                        } else {
-                            "Set up your model and prompts, then send a message."
-                        })
-                    ]
-                    .spacing(16),
-                )
-                .center_y(Fill)
-                .width(Fill)
-                .into()
-            } else {
-                self.settled_page(here.unwrap())
-            };
-            #[cfg(feature = "media")]
-            let stage: Element<'_, Input, Theme, Renderer> = if self.state.media.picture.is_some()
-                && (!live || self.state.caption_hidden)
-            {
-                let mut screen = h_stage::Scene::default();
-                self.state.media.paint(&mut screen);
-                if self.media.cinema || self.active.deck.is_empty() || live {
-                    screen.view()
-                } else {
-                    iced_widget::stack![
-                        screen.view(),
-                        container(stage)
-                            .style(|_| iced_widget::container::Style::default()
-                                .background(iced_wgpu::core::Color::from_rgba(0., 0., 0., 0.48)))
-                            .padding(16)
-                            .height(Fill)
-                            .width(Fill)
-                    ]
-                    .into()
-                }
-            } else {
-                stage
-            };
-            let has_pair = idle && !self.active.deck.is_empty();
-            let child = self.active.parent.is_some();
-            let mut edits = row![
-                button(if self.active.card.anchor.is_some() {
-                    "Edit input"
-                } else {
-                    "Edit user"
-                })
-                .on_press_maybe(
-                    (idle
-                        && self
-                            .active
-                            .card
-                            .input(self.active.deck.get(self.active.index))
-                            .is_some())
-                    .then_some(Review(Action::Open(Target::User)))
-                ),
-                button("Edit reply")
-                    .on_press_maybe(has_pair.then_some(Review(Action::Open(Target::Reply)))),
-                button(if child { "Entry context" } else { "Sidequest" }).on_press_maybe(
-                    (has_pair || (child && idle)).then_some(Review(Action::Open(Target::Entry)))
-                )
-            ]
-            .spacing(8);
-            if child {
-                edits = edits
-                    .push(
-                        button("Back to parent")
-                            .on_press_maybe(idle.then_some(Review(Action::PauseQuest))),
-                    )
-                    .push(
-                        button("Review return")
-                            .on_press_maybe(idle.then_some(Review(Action::Open(Target::Return)))),
-                    );
-            }
-            let navigation = row![
-                button("New call").on_press_maybe((!child).then_some(NewCall)),
-                button("Calls & files").on_press_maybe(idle.then_some(Files(files::Action::Open))),
-                button("Map").on_press_maybe(
-                    (idle && (!self.active.deck.is_empty() || self.active.card.anchor.is_some()))
-                        .then_some(Navigate(map::Action::Toggle))
-                ),
-                text_input("Find in this call", &self.active.query)
-                    .id("call-search")
-                    .on_input(Query)
-                    .on_submit_maybe(idle.then_some(Find(1))),
-                button("Prev hit").on_press_maybe(idle.then_some(Find(-1))),
-                button("Next hit").on_press_maybe(idle.then_some(Find(1)))
-            ]
-            .spacing(8);
-            #[cfg(feature = "media")]
-            let navigation =
-                navigation.push(button("Player").on_press(Media(media::Control::Panel)));
-            let navigation =
-                navigation.push(button("Plugins").on_press(Plugin(plugins::Control::Open)));
-            let waiting = here.is_some_and(|id| self.state.waiting.contains(&id))
-                && self.state.replay != here;
-            let cached = here.filter(|_| self.active.card.cached && !live && !current && !waiting);
-            let transport = row![
-                button(if self.state.paused { "Resume" } else { "Pause" }).on_press_maybe(
-                    (!idle || self.state.paused || self.state.ongoing).then_some(Pause)
-                ),
-                if let Some(id) = cached.filter(|_| self.state.voice_enabled) {
-                    button("Play cached").on_press(CachedReplay(id))
-                } else {
-                    button(if waiting {
-                        "Dequeue"
-                    } else if self.state.voice_enabled {
-                        "Play voice"
-                    } else {
-                        "Replay captions"
-                    })
-                    .on_press_maybe((here.is_some() && !live && !current).then_some(Replay))
-                },
-                cached
-                    .filter(|_| !self.state.voice_enabled)
-                    .map(|id| button("Play cached").on_press(CachedReplay(id))),
-                button("Skip").on_press_maybe(
-                    (self.state.replay.is_some() || self.state.checking_voice).then_some(Skip)
-                ),
-                button("Inspect").on_press_maybe((!self.active.deck.is_empty()).then_some(Inspect)),
-                text(format!("Queue  {}", self.state.waiting.len())),
-                button(if self.state.muted { "Unmute" } else { "Mute" })
-                    .on_press(Sound(sound::Control::Mute)),
-                button("Stop TTS").on_press_maybe(
-                    (self.state.speaking
-                        && self.state.active.is_some()
-                        && self.state.replay.is_none())
-                    .then_some(Sound(sound::Control::StopVoice))
-                ),
-                button(if self.state.caption_hidden {
-                    "Show CC"
-                } else {
-                    "Hide CC"
-                })
-                .on_press(Sound(sound::Control::Subtitles))
-            ]
-            .push(button(if self.focus { "Expand" } else { "Focus" }).on_press(Focus))
-            .spacing(8)
-            .wrap();
-            let pager = row![
-                button("Previous").on_press_maybe((self.active.index > 0).then_some(Page(-1))),
-                text(format!(
-                    "{} / {}",
-                    if self.active.deck.is_empty() {
-                        0
-                    } else {
-                        self.active.index + 1
-                    },
-                    self.active.deck.len()
-                )),
-                button("Next").on_press_maybe(
-                    (self.active.index + 1 < self.active.deck.len()).then_some(Page(1))
-                ),
-                button("Retry")
-                    .on_press_maybe((idle && !self.active.deck.is_empty()).then_some(Retry)),
-                button(text(format!(
-                    "Swipe  {}/{}",
-                    if self.active.card.alternatives.is_empty() {
-                        0
-                    } else {
-                        self.active.card.position + 1
-                    },
-                    self.active.card.alternatives.len()
-                )))
-                .on_press_maybe(
-                    (idle && self.active.card.alternatives.len() > 1).then_some(Swipe(1))
-                )
-            ]
-            .spacing(8)
-            .push(idle.then_some(edits))
-            .wrap();
-            let mut attachments = row![].spacing(4);
-            for (i, (mime, data)) in self.active.files.iter().enumerate() {
-                attachments = attachments.push(
-                    row![
-                        button(text(format!("{mime}  {}K", data.len().div_ceil(1024))).size(12))
-                            .on_press_maybe(
-                                mime.starts_with("image/")
-                                    .then_some(Files(files::Action::Picture(i)))
-                            ),
-                        button(text("×").size(12)).on_press(Files(files::Action::Remove(i)))
-                    ]
-                    .spacing(2),
-                );
-            }
-            #[cfg(feature = "media")]
-            if let Some((_, time, _)) = &self.media.attached {
-                attachments = attachments.push(
-                    row![
-                        button(
-                            text(format!("Video frame {}", crate::player::format_time(*time)))
-                                .size(12),
-                        )
-                        .on_press(Files(files::Action::Picture(self.active.files.len()))),
-                        button(text("×").size(12)).on_press(Media(media::Control::Unshare))
-                    ]
-                    .spacing(2),
-                );
-            }
-            let composer = column![
-                self.active.card.anchor.as_ref().map(|a| row![
-                    text(format!(
-                        "Sending after {}  ·  {}",
-                        a.role.label(),
-                        a.preview
-                    ))
-                    .size(14)
-                    .width(Fill),
-                    has_pair.then(|| button("Use shown reply").on_press(Page(0)))
-                ]
-                .spacing(8)),
-                self.live_settings(),
-                (!self.active.fallback.is_empty()).then(|| text(
-                    self.active.fallback.chars().take(112).collect::<String>()
-                )
-                .size(13)),
-                self.completions(),
-                (self.staged_count() > 0).then_some(attachments.wrap()),
-                row![
-                    self.state
-                        .dictation_enabled
-                        .then(|| button(if self.mic.is_some() {
-                            "Finish"
-                        } else {
-                            "Dictate"
-                        })
-                        .on_press(Dictate)),
-                    button("Attach")
-                        .on_press(Files(files::Action::Choose(crate::files::Kind::Attachment))),
-                    self.message_editor(),
-                    self.queued().then(|| button("Recall").on_press(Recall)),
-                    self.state
-                        .series
-                        .map(|s| button(text(format!("End ×{}", s.remaining)))
-                            .on_press(Quick(quick::Control::Cancel))),
-                    button(send)
-                        .style(look::primary)
-                        .on_press(Send)
-                        .padding([12, 20])
-                ]
-                .spacing(10)
-            ]
-            .spacing(6);
-            if self.focus {
-                column![stage, transport, composer]
-                    .spacing(12)
-                    .height(Fill)
-                    .into()
-            } else {
-                column![navigation, stage, pager, transport, composer]
-                    .spacing(12)
-                    .height(Fill)
-                    .into()
-            }
-        };
-        container(
-            column![
-                head,
-                panel,
-                self.mic.as_ref().map(|_| row![
-                    text(format!(
-                        "{}   {}",
-                        self.dictated.label,
-                        self.dictated
-                            .words
-                            .chars()
-                            .rev()
-                            .take(96)
-                            .collect::<Vec<_>>()
-                            .into_iter()
-                            .rev()
-                            .collect::<String>()
-                    ))
-                    .width(Fill),
-                    button("Cancel mic").on_press(CancelMic)
-                ]),
-                row![
-                    text(if self.queued() && !self.state.saving {
-                        self.state.queue_hint.as_ref()
-                    } else {
-                        self.panel_status()
-                    })
-                    .width(Fill)
-                    .size(14),
-                    text(if let Some(p) = &self.profile {
-                        format!("{}   ·   {}", p.name, self.backups.status)
-                    } else {
-                        "Scratch profile    ·    Discarded on close.".to_owned()
-                    })
-                    .size(13)
-                ]
-                .spacing(8)
-            ]
-            .spacing(16),
-        )
-        .padding(28)
-        .width(Fill)
-        .height(Fill)
-        .into()
     }
 }

@@ -73,7 +73,17 @@ fn onPlane(q:vec2f, size:vec2f) -> vec2f {
     let haze=exp(-36.*pow(abs(p.y-s.pose.y/sz.y+(swirl-0.5)*0.18),2.));
     let strand=pow(max(flow,0.),4.)*0.24;
     let veil=haze*(0.12+0.72*swirl+strand)*(1.-smoothstep(0.22,0.52,abs(p.x)));
-    var rgb=vec3f(0.004,0.0055,0.007)+veil*vec3f(0.021,0.042,0.043);
+    // Quiet, static folds in the background. Screen-space grain keeps the
+    // shadows smooth on 8-bit panels without adding a new animation clock.
+    let arch=0.20*sin(p.x*5.5)-0.05;
+    let rim=0.026*sin(6.0*p.x+0.9);
+    let band=p.y+arch;
+    let soft=exp(-9.*abs(band))*(0.44+0.56*smoothstep(0.,0.42,abs(p.x)));
+    let sweep=exp(-30.*abs(band+rim))*smoothstep(0.09,0.42,abs(p.x));
+    let wash=mix(vec3f(0.008,0.046,0.047),vec3f(0.021,0.026,0.068),smoothstep(-0.36,0.36,p.x));
+    let grain=(hash(floor(vertex.clip.xy))-0.5)*0.002;
+    var rgb=vec3f(0.003,0.0045,0.008)+veil*vec3f(0.016,0.029,0.037);
+    rgb+=wash*(0.63*soft+0.3*sweep)+grain;
     if s.options.x>0.5 {
         let raw=vec2f(textureDimensions(movie));
         let transpose=s.orientation.x>0.5;

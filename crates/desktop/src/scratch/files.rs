@@ -18,6 +18,8 @@ pub enum Action {
     Close,
     Title(String),
     Rename,
+    Manage,
+    Page(usize),
     Select(Id),
     Search(String),
     Find,
@@ -63,6 +65,9 @@ pub(super) struct Files {
     name: String,
     query: String,
     hits: Vec<(Id, String)>,
+    searched: bool,
+    manage: bool,
+    page: usize,
     confirm: Option<(Id, bool, String)>,
     export: Option<Export>,
     job: Option<Job>,
@@ -106,131 +111,272 @@ impl Files {
         self.job = Some(Job { label, cancel, rx });
         Ok(())
     }
-    pub fn view(
-        &self,
-        call: Id,
-        parent: Option<Id>,
-        profile: Option<&crate::profile::Profile>,
-    ) -> Element<'_, Input, Theme, Renderer> {
+    pub(super) fn show_management(&mut self) {
+        self.manage = true;
+    }
+    pub(super) fn modal(&self) -> bool {
+        self.job.is_some()
+            || self.picture.is_some()
+            || self.confirm.is_some()
+            || self.export.is_some()
+    }
+    pub(super) fn view<'a>(&'a self, app: &'a Scratch) -> Element<'a, Input, Theme, Renderer> {
         use self::Action::*;
         use Input::Files;
+        use iced_wgpu::core::alignment::Vertical;
+        use look::{ACCENT, DEEP, Icon, MUTED, button, glyph, heading, hint, text_input};
         if let Some((image, w, h)) = &self.picture {
-            return iced_widget::column![
+            return column![
                 row![
                     text(format!("Attachment   ·   {w} × {h}")).width(Fill),
                     button("Back").on_press(Files(Close))
                 ],
                 iced_widget::image(image.clone()).width(Fill).height(Fill)
             ]
-            .spacing(8)
+            .spacing(12)
             .into();
         }
         if let Some(job) = &self.job {
             return container(
-                column![text(job.label), button("Cancel").on_press(Files(Cancel))].spacing(16),
+                column![heading(job.label), button("Cancel").on_press(Files(Cancel))].spacing(16),
             )
-            .center_y(Fill)
+            .center(Fill)
             .into();
         }
-        if let Some((_, _, info)) = &self.confirm {
+        if let Some((_, whole, info)) = &self.confirm {
             return container(
-                column![
-                    text(info).size(22),
-                    row![
-                        button("Keep").on_press(Files(Cancel)),
-                        button("Delete permanently").on_press(Files(Confirm))
+                container(
+                    column![
+                        text(if *whole {
+                            "Delete conversation?"
+                        } else {
+                            "Delete reply?"
+                        })
+                        .size(25)
+                        .font(look::STRONG),
+                        text(info).size(17),
+                        row![
+                            button("Cancel").on_press(Files(Cancel)),
+                            button("Delete permanently")
+                                .style(look::danger)
+                                .on_press(Files(Confirm))
+                        ]
+                        .spacing(12)
                     ]
-                    .spacing(20)
-                ]
-                .spacing(24),
+                    .spacing(22),
+                )
+                .max_width(510),
             )
-            .center_y(Fill)
+            .center(Fill)
             .into();
         }
         if let Some(e) = &self.export {
-            return container(column![
-                text("Export selected branch").size(24),
+            return container(container(column![
+                text("Export selected branch").size(24).font(look::STRONG),
                 text(format!("{} portable rows including {} return summaries. Includes compatible swipes.",e.rows,e.checkpoints)),
                 text(format!("Left on this device   ·   {} hidden and {} other messages, {} mid-turn directions, {} attachments, {} actions, settings and plugin state.",e.hidden,e.omitted_messages,e.steers,e.attachments,e.actions)),
-                text("The saved file contains readable private dialogue. Only share it with people you trust."),
-                row![button("Cancel").on_press(Files(Cancel)),button("Save new JSONL…").on_press(Files(Choose(FileKind::Export)))].spacing(20)
-            ].spacing(20)).center_y(Fill).into();
+                text("The file contains private dialogue. Only share it with people you trust.").color(look::WARN),
+                row![button("Cancel").on_press(Files(Cancel)),button("Save new JSONL…").style(look::primary).on_press(Files(Choose(FileKind::Export)))].spacing(12)
+            ].spacing(20)).max_width(540)).center(Fill).into();
         }
-        let mut content = column![
+        let v = &app.active;
+        let ready = !app.running();
+        let current = v.parent.unwrap_or(v.call);
+        let can_rename = ready && !self.name.trim().is_empty() && self.name.trim() != v.title;
+        let title = text_input("Conversation name", &self.name)
+            .id("conversation-title")
+            .on_input(|s| Files(Title(s)))
+            .on_submit_maybe(can_rename.then_some(Files(Rename)));
+        let new = button(
             row![
-                text("Conversations").width(Fill).size(24),
-                button("Back").on_press(Files(Close))
+                glyph(Icon::Plus, 16., DEEP),
+                text("New conversation").font(look::STRONG).size(14)
             ]
-            .spacing(12),
+            .align_y(Vertical::Center)
+            .spacing(8),
+        )
+        .style(look::primary)
+        .on_press_maybe((ready && v.parent.is_none()).then_some(Input::NewCall));
+        let current_row = column![
             row![
-                text_input("Title", &self.name)
-                    .on_input(|s| Files(Title(s)))
-                    .on_submit(Files(Rename)),
-                button("Rename").on_press(Files(Rename)),
-                button("Delete call").on_press(Files(Delete(true)))
+                look::eyebrow(if v.parent.is_some() {
+                    "CURRENT SIDEQUEST"
+                } else {
+                    "CURRENT CONVERSATION"
+                })
+                .width(Fill),
+                v.parent.is_none().then_some(new)
             ]
-            .spacing(12),
+            .align_y(Vertical::Center),
             row![
-                button("Follow to latest").on_press(Files(Follow)),
-                button("Next user version").on_press(Files(NextUser)),
-                button("Delete reply").on_press(Files(Delete(false))),
-                button("Export branch").on_press(Files(Prepare))
+                title,
+                button("Rename").on_press_maybe(can_rename.then_some(Files(Rename))),
+                button(if self.manage { "Less" } else { "Manage" }).on_press(Files(Manage))
             ]
-            .spacing(12),
-            row![
-                button("Import JSONL…").on_press(Files(Choose(FileKind::Import))),
-                text("Opens a new chat with no model connected. Your original file stays intact.")
-            ]
-            .spacing(16),
+            .spacing(8)
+            .align_y(Vertical::Center)
         ]
-        .spacing(14);
-        if let Some(p) = profile {
-            content = content.push(
+        .spacing(10);
+        let mut content = column![
+            (!ready).then(
+                || text("Finish playback or stop the turn to manage conversations.")
+                    .size(14)
+                    .color(look::WARN)
+            ),
+            current_row,
+        ]
+        .spacing(16);
+        if self.manage {
+            let pair = ready && !v.deck.is_empty();
+            let mut options=column![
+                heading("Files & backups"),
                 row![
-                    button("Back up now").on_press(Files(Backup)),
-                    text(format!("Local snapshots   ·   {}", p.backups().display())).size(14)
+                    button("Import JSONL…").on_press_maybe(ready.then_some(Files(Choose(FileKind::Import)))),
+                    button("Export branch…").on_press_maybe(pair.then_some(Files(Prepare))),
+                    app.profile.is_some().then(||button("Back up now").on_press_maybe(ready.then_some(Files(Backup))))
+                ].spacing(8).wrap(),
+                hint("Import creates a conversation with no model connected. Your original file stays intact."),
+            ].spacing(10);
+            if let Some(p) = &app.profile {
+                options = options.push(
+                    text(format!(
+                        "Local snapshots   ·   {}\n{}",
+                        p.backups().display(),
+                        app.backups.status
+                    ))
+                    .size(13)
+                    .color(MUTED),
+                )
+            }
+            options = options.push(
+                row![
+                    button("Follow to latest").on_press_maybe(pair.then_some(Files(Follow))),
+                    button("Next user version").on_press_maybe(pair.then_some(Files(NextUser))),
+                    button("Delete conversation…")
+                        .style(look::danger)
+                        .on_press_maybe(ready.then_some(Files(Delete(true))))
                 ]
-                .spacing(14),
-            )
+                .spacing(8)
+                .wrap(),
+            );
+            content = content.push(look::section(options).id("files-backups"));
         }
+        let lookup = ready && !self.query.trim().is_empty();
+        let search = text_input("Filter titles or search messages", &self.query)
+            .id("library-search")
+            .on_input(|s| Files(Search(s)))
+            .on_submit_maybe(lookup.then_some(Files(Find)));
+        let term = self.query.trim().to_lowercase();
         content = content.push(
             row![
-                text_input("Search across main conversations", &self.query)
-                    .on_input(|s| Files(Search(s)))
-                    .on_submit(Files(Find)),
-                button("Find").on_press(Files(Find))
+                search,
+                (!term.is_empty()).then(|| button("Clear").on_press(Files(Search(String::new())))),
+                button("Search messages").on_press_maybe(lookup.then_some(Files(Find)))
             ]
-            .spacing(12),
+            .spacing(8)
+            .align_y(Vertical::Center),
         );
-        if self.hits.len() == 100 {
-            content = content.push(
-                text("Showing the top 100 matches. Open a call to search its full list.").size(14),
-            );
-        }
-        for (id, label) in &self.hits {
-            content = content.push(button(text(label)).on_press(Files(Hit(*id))));
-        }
-        for c in self.list.iter().filter(|c| c.parent.is_none()) {
-            let current = c.id == call || Some(c.id) == parent;
-            let badge = if current {
-                "Here"
-            } else if c.active.is_some() {
-                "Resume sidequest"
-            } else {
-                "Open"
+        let mut rows = column![].spacing(6);
+        if self.searched {
+            let title = match self.hits.len() {
+                0 => "No messages found in main conversations",
+                100 => "Top 100 matches   ·   Open a conversation to search its full history",
+                _ => "Messages in main conversations",
             };
-            content = content.push(
-                row![
-                    button(badge)
-                        .on_press_maybe((!current).then_some(Files(Select(c.id))))
-                        .width(170),
-                    text(c.name.chars().take(80).collect::<String>()).width(Fill),
-                    text(format!("{} messages", c.count)).size(14)
+            rows = rows.push(hint(title));
+            for (id, label) in &self.hits {
+                rows = rows.push(
+                    button(text(label).size(15))
+                        .width(Fill)
+                        .padding(12)
+                        .on_press_maybe(ready.then_some(Files(Hit(*id)))),
+                );
+            }
+        } else {
+            const PAGE: usize = 40;
+            let matches = self.list.iter().filter(|c| {
+                c.parent.is_none() && (term.is_empty() || c.name.to_lowercase().contains(&term))
+            });
+            let total = matches.clone().count();
+            let page = self.page.min(total.saturating_sub(1) / PAGE);
+            if total == 0 {
+                rows = rows.push(hint("No titles match. Try searching messages instead."));
+            }
+            if total > PAGE {
+                rows = rows.push(
+                    row![
+                        text(format!(
+                            "{}–{} of {total}",
+                            page * PAGE + 1,
+                            ((page + 1) * PAGE).min(total)
+                        ))
+                        .width(Fill)
+                        .color(MUTED),
+                        button("Previous").on_press_maybe(
+                            (page > 0).then_some(Files(Page(page.saturating_sub(1))))
+                        ),
+                        button("Next").on_press_maybe(
+                            ((page + 1) * PAGE < total).then_some(Files(Page(page + 1)))
+                        )
+                    ]
+                    .spacing(8)
+                    .align_y(Vertical::Center),
+                )
+            }
+            for c in matches.skip(page * PAGE).take(PAGE) {
+                let here = c.id == current;
+                let color = if here { ACCENT } else { MUTED };
+                let hint = if here {
+                    "Return"
+                } else if c.active.is_some() {
+                    "Resume sidequest"
+                } else {
+                    "Open"
+                };
+                let card = row![
+                    glyph(if here { Icon::Wave } else { Icon::Book }, 19., color),
+                    column![
+                        text(look::short(&c.name, 82)).size(16).font(look::STRONG),
+                        text(format!(
+                            "{} {}   ·   #{}",
+                            c.count,
+                            if c.count == 1 { "message" } else { "messages" },
+                            c.id
+                        ))
+                        .size(13)
+                        .color(MUTED)
+                    ]
+                    .spacing(4)
+                    .width(Fill),
+                    text(hint).size(14).color(color),
+                    glyph(Icon::Right, 14., color)
                 ]
-                .spacing(12),
-            )
+                .spacing(12)
+                .align_y(Vertical::Center);
+                let action = if here {
+                    Some(Input::ReturnToStage)
+                } else {
+                    ready.then_some(Files(Select(c.id)))
+                };
+                let mut item = button(card)
+                    .padding([12, 16])
+                    .width(Fill)
+                    .on_press_maybe(action);
+                if here {
+                    item = item.style(look::selected);
+                }
+                rows = rows.push(item);
+            }
         }
-        scrollable(content.padding(8)).height(Fill).into()
+        content = content.push(rows);
+        scrollable(content.padding(iced_wgpu::core::Padding {
+            right: 14.,
+            bottom: 18.,
+            ..Default::default()
+        }))
+        .id("settings-panel")
+        .height(Fill)
+        .into()
     }
 }
 fn read(kind: FileKind, path: PathBuf, cancel: Arc<AtomicBool>) -> Result<Ready> {
@@ -314,7 +460,7 @@ impl Scratch {
             h.db.message(id)
         })?;
         if m.conversation != self.active.call || m.role != Role::Assistant {
-            return Err(Error::Invalid("Choose a reply in this call"));
+            return Err(Error::Invalid("Choose a reply in this conversation"));
         }
         let has_child = self.db.run(move |h| h.db.quest_at(id))?.is_some();
         let preview = m.text.chars().take(72).collect::<String>();
@@ -438,6 +584,7 @@ impl Scratch {
                     format!("Imported.{report} Choose a model and review prompts before sending.");
             }
             Ready::Found(hits) => {
+                self.files.searched = true;
                 self.files.hits = hits
                     .into_iter()
                     .map(|h| {
@@ -486,8 +633,12 @@ impl Scratch {
         let call = self.active.call;
         match action {
             Cancel => {
-                self.files.export = None;
-                self.files.confirm = None;
+                if self.files.list.is_empty() && self.files.confirm.is_some() {
+                    self.files = Files::default();
+                } else {
+                    self.files.export = None;
+                    self.files.confirm = None;
+                }
             }
             Open => {
                 self.files = Files {
@@ -502,6 +653,8 @@ impl Scratch {
             Close => self.files = Files::default(),
             Backup => self.backups.start(true)?,
             Title(s) => self.files.name = s,
+            Manage => self.files.manage = !self.files.manage,
+            Page(i) => self.files.page = i,
             Rename => {
                 let value = self.files.name.trim().to_owned();
                 let title = value.clone();
@@ -510,6 +663,7 @@ impl Scratch {
                     h.db.calls()
                 })?;
                 self.active.title = title;
+                self.active.status = "Conversation renamed".into();
             }
             Delete(whole) => self.request_delete(whole)?,
             Confirm => self.confirm_delete()?,
@@ -542,6 +696,8 @@ impl Scratch {
             }
             Search(q) => {
                 self.files.query = q;
+                self.files.page = 0;
+                self.files.searched = false;
                 self.files.hits.clear();
             }
             Find => {
@@ -563,6 +719,7 @@ impl Scratch {
                         "Pause the active sidequest to visit the parent match",
                     ));
                 }
+                self.chrome.search = true;
                 self.active.query = query;
                 self.active.hit = Some(id);
                 self.land(id)?;
@@ -650,4 +807,46 @@ impl Scratch {
         }
         Ok(())
     }
+}
+
+#[test]
+fn transport_stays_live_while_a_file_is_loading_and_in_the_finder() -> Result<()> {
+    let mut app = Scratch::new()?;
+    let call = app.active.call;
+    let reply = app.db.run(move |h| {
+        h.db.append(
+            call,
+            Line {
+                role: Role::Assistant,
+                text: "Stay here a moment. No need to hurry.",
+                name: "Fixture",
+                speaker: None,
+                stamp: 1,
+            },
+        )
+    })?;
+    app.refresh(reply)?;
+    app.handle(Input::Replay)?;
+    let (_sender, rx) = mpsc::channel();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    app.files.job = Some(Job {
+        label: "Opening image…",
+        cancel: cancelled.clone(),
+        rx,
+    });
+    app.handle(Input::Pause)?;
+    assert!(app.state.paused);
+    app.handle(Input::Skip)?;
+    assert!(app.state.paused && !app.running());
+    assert!(app.files.running() && !cancelled.load(Ordering::Acquire));
+    app.files.job = None;
+    app.handle(Input::Pause)?;
+    app.handle(Input::Replay)?;
+    app.handle(Input::Settings(settings::Control::Toggle))?;
+    assert!(app.finding_setting() && app.running());
+    app.escape();
+    assert!(app.finding_setting() && !app.running());
+    app.escape();
+    assert!(!app.editing());
+    Ok(())
 }

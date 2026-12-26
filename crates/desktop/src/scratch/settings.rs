@@ -13,8 +13,8 @@ pub enum Control {
     Open(usize),
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Page {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
     Setup(Tab),
     Voice,
     Plugins,
@@ -48,15 +48,21 @@ use Page::*;
 const TOPICS: &[Topic] = &[
     topic(
         Setup(Tab::Model),
-        "",
-        "Model   /   Saved connections",
+        "saved",
+        "Model   /   Saved models",
         "provider switch history remove edit defaults",
     ),
     topic(
         Setup(Tab::Model),
         "connection",
-        "Model   /   Endpoint and credentials",
-        "connection url auth api key local only hosted ollama openai openrouter routing anthropic claude glm kimi deepseek gemini websocket http protocol privacy",
+        "Model   /   Provider and API key",
+        "connection auth api key local only hosted ollama openai chatgpt openrouter anthropic claude glm kimi deepseek gemini grok xai meta lm studio",
+    ),
+    topic(
+        Setup(Tab::Model),
+        "advanced",
+        "Model   /   Advanced",
+        "endpoint url custom compatibility openrouter routing websocket http protocol privacy",
     ),
     topic(
         Setup(Tab::Model),
@@ -71,10 +77,16 @@ const TOPICS: &[Topic] = &[
         "prompt cache read write rates pricing cost usage USD",
     ),
     topic(
+        Setup(Tab::Stack),
+        "",
+        "Prompts   /   Order and enable prompts",
+        "instruction stack add preset switch turn on off group history move reorder organize",
+    ),
+    topic(
         Setup(Tab::Prompts),
         "",
-        "Prompts   /   Edit the stack",
-        "instruction order character history marker version revision undo redo group move reorder",
+        "Prompts   /   Edit a prompt",
+        "instruction text character history marker version revision undo redo",
     ),
     topic(
         Setup(Tab::Rules),
@@ -168,15 +180,27 @@ const TOPICS: &[Topic] = &[
     ),
     topic(
         Plugins,
-        "",
+        "packages",
         "Plugins   /   Installed packages",
         "binaurals install enable reload disable remove permissions stereo signal beats",
     ),
     topic(
+        Plugins,
+        "plugin-replay",
+        "Plugins   /   Replay an action",
+        "manual repeat recent tools binaurals history presets",
+    ),
+    topic(
         Files,
         "",
-        "Files   /   Calls, backups and interchange",
-        "restore import export JSONL SillyTavern rename delete conversations",
+        "Conversations   /   Open or rename",
+        "new load name find search history conversations titles",
+    ),
+    topic(
+        Files,
+        "files-backups",
+        "Conversations   /   Backups and interchange",
+        "restore import export JSONL SillyTavern delete conversations",
     ),
     #[cfg(feature = "media")]
     topic(
@@ -238,7 +262,8 @@ impl Search {
         hits.sort_unstable();
         self.results = hits.into_iter().map(|(_, i)| i).collect();
     }
-    pub(super) fn view<'a>(&'a self, state: &'a Snapshot) -> Element<'a, Input, Theme, Renderer> {
+    pub(super) fn view<'a>(&'a self, app: &'a Scratch) -> Element<'a, Input, Theme, Renderer> {
+        let state = &app.state;
         use Control::*;
         use Input::Settings;
         use look::{button, text_input};
@@ -268,22 +293,25 @@ impl Search {
             let title = if available(i) {
                 item.title
             } else {
-                "Files   /   Available after the turn"
+                "Conversations   /   Available after the turn"
             };
             let mut pick = button(text(title).size(17))
                 .width(Fill)
                 .padding(10)
                 .on_press_maybe(available(i).then_some(Settings(Open(i))));
             if self.selected == pos && available(i) {
-                pick = pick.style(look::primary);
+                pick = pick.style(look::selected);
             }
             results = results.push(pick);
         }
         container(
             column![
                 row![
-                    text("Find settings").size(23).width(Fill),
-                    button("Stop turn").on_press_maybe(state.active.map(|_| Input::Stop)),
+                    text("Find settings")
+                        .font(look::STRONG)
+                        .size(23)
+                        .width(Fill),
+                    app.workspace_transport(),
                     button("Back   ·   Ctrl+K").on_press(Settings(Toggle)),
                 ]
                 .spacing(10),
@@ -295,7 +323,8 @@ impl Search {
                         "{} results    ·    ↑ ↓ select    ·    Enter opens",
                         hits.len()
                     ))
-                    .size(15)
+                    .size(14)
+                    .color(look::MUTED)
                     .width(Fill),
                     button("Previous").on_press_maybe((page > 0).then_some(Settings(Step(-6)))),
                     button("Next")
@@ -315,6 +344,14 @@ impl Scratch {
         self.settings.is_some()
     }
     pub(crate) fn settings_section(input: &Input) -> Option<&'static str> {
+        if let Input::Connection(control) = input {
+            use connections::Control::*;
+            return match control {
+                Edit(_) | Choose(_) | Use | Apply(_) | AllowHosting(_) => Some("connection"),
+                ReviewHosting(_) => Some("hosting"),
+                _ => None,
+            };
+        }
         let Input::Settings(Control::Open(i)) = input else {
             return None;
         };
@@ -327,13 +364,7 @@ impl Scratch {
                 return Ok(());
             }
             // Preserve a pending confirmation, file job or microphone session.
-            #[cfg(feature = "media")]
-            if self.media.open {
-                return Ok(());
-            }
-            if self.files.open
-                || self.files.running()
-                || self.plugins.open
+            if self.files.modal()
                 || self.active.review.is_some()
                 || self.map.is_some()
                 || self.mic.is_some()
@@ -361,23 +392,12 @@ impl Scratch {
                     return Err(Error::Invalid("Finish the turn before opening Files"));
                 }
                 self.settings = None;
-                self.quick.open = false;
-                match result.page {
-                    Setup(tab) => {
-                        self.sound.open = false;
-                        if !self.active.setup {
-                            self.handle(Input::Setup)?;
-                        }
-                        if self.active.prompts.tab != tab {
-                            self.prompt(prompts::Control::Show(tab))?;
-                        }
-                    }
-                    Voice if !self.sound.open => self.sound(sound::Control::Open)?,
-                    Plugins => self.handle(Input::Plugin(plugins::Control::Open))?,
-                    Files => self.handle(Input::Files(files::Action::Open))?,
-                    #[cfg(feature = "media")]
-                    Player => self.handle(Input::Media(media::Control::Panel))?,
-                    Voice => (),
+                self.open_page(result.page)?;
+                if result.page == Page::Setup(Tab::Model) {
+                    self.connections.reveal(result.section);
+                }
+                if result.section == "files-backups" {
+                    self.files.show_management();
                 }
             }
             _ => (),
@@ -417,6 +437,11 @@ fn only_matching_controls_open_and_the_query_stays_out_of_the_draft() -> Result<
     assert!(scratch.active.setup);
     assert!(!scratch.sound.open);
     assert_eq!(scratch.active.prompts.tab, Tab::Model);
+    scratch.handle(Settings(Toggle))?;
+    scratch.handle(Settings(Filter("reorder prompts".into())))?;
+    let i = scratch.settings.as_ref().unwrap().results[0];
+    scratch.handle(Settings(Open(i)))?;
+    assert_eq!(scratch.active.prompts.tab, Tab::Stack);
     assert_eq!(scratch.composed(), "private first draft");
     assert!(!scratch.running());
     Ok(())

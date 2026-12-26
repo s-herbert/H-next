@@ -5,6 +5,7 @@ use h_call::{
     chat::{Stream, Terminal},
     generation::{Opening, Settings},
 };
+use look::{MUTED, STRONG, button, text_input};
 
 const ENTRY: &str = "Prepare a brief handoff from this conversation into the sidequest. Capture requests, mood, relevant facts and unresolved next steps. Keep the speaker's voice. Do not invent events.";
 const RETURN: &str = "Write a first-person memory checkpoint in your own voice about the sidequest that just ended. Use at most two short paragraphs. Include the mood, length, what the user responded to, decisions and details worth carrying forward. Base it on the name alone if there was no dialogue.";
@@ -67,7 +68,9 @@ impl Instructions {
                 .map(|r| Input::Review(History(Some(r.id))));
             return Some(
                 iced_widget::column![
-                    text("Summary requests in this conversation"),
+                    text("Summary requests in this conversation")
+                        .font(STRONG)
+                        .size(22),
                     scrollable(rows).height(Fill),
                     row![
                         button("Back").on_press(Input::Review(Cancel)),
@@ -85,14 +88,14 @@ impl Instructions {
             return None;
         }
         Some(iced_widget::column![
-            text("Summary instructions"),
-            text("Only used when you generate a summary. Saving shares these instructions across calls and models using this preset.").size(15),
-            text_editor(&self.draft.content).height(Fill)
+            text("Summary instructions").font(STRONG).size(22),
+            text("These instructions guide summary generation for every conversation and model using this preset.").size(15).color(MUTED),
+            text_editor(&self.draft.content).height(Fill).style(look::editor).padding(14)
                 .on_action(|a|Input::Review(Edit(a)))
                 .key_binding(|k| crate::editor::key(k,Input::Review(Undo),Input::Review(Redo))),
             row![
                 button("Back to draft").on_press(Input::Review(Cancel)),
-                button("Save for preset").on_press(Input::Review(SavePrompt)),
+                button("Save for preset").style(look::primary).on_press(Input::Review(SavePrompt)),
                 button("Reset to default").on_press(Input::Review(ResetPrompt))
             ].spacing(8).wrap()
         ].height(Fill).spacing(10).into())
@@ -224,11 +227,28 @@ impl Review {
     }
     pub fn view(&self, child: bool, model: Option<&str>) -> Element<'_, Input, Theme, Renderer> {
         use Action::*;
-        let title = match self.target {
-            Target::User => "Your message",
-            Target::Reply => "Reply",
-            Target::Entry => "Sidequest entry   ·   Summary replaces the parent history",
-            Target::Return => "Return to parent   ·   Review the checkpoint before ending",
+        let (title, details) = match self.target {
+            Target::User => (
+                "Edit your message",
+                "Save here or resend your edit on a new branch.",
+            ),
+            Target::Reply => ("Edit reply", "Saving replaces the text of this reply."),
+            Target::Entry if self.full => (
+                "Sidequest context",
+                "Full history is in use. Choose a summary to replace it with just the text below.",
+            ),
+            Target::Entry => (
+                if child {
+                    "Sidequest context"
+                } else {
+                    "Start a sidequest"
+                },
+                "Give this sidequest a summary of what came before, or bring the full parent history.",
+            ),
+            Target::Return => (
+                "Return to parent",
+                "Review what to carry back. Saving ends this sidequest and adds the summary to its parent.",
+            ),
         };
         if let Some(form) = &self.instructions
             && let Some(view) = form.view()
@@ -237,7 +257,7 @@ impl Review {
         }
         if let Some(partial) = self.preview() {
             return iced_widget::column![
-                text("Generating a draft"),
+                text("Generating a draft…").font(STRONG).size(22),
                 scrollable(text(partial)).height(Fill),
                 button("Stop and keep previous draft").on_press(Input::Review(Cancel))
             ]
@@ -253,7 +273,11 @@ impl Review {
                 Target::Entry => "Use summary",
                 _ => "Save in place",
             };
-            controls = controls.push(button(save).on_press(Input::Review(Save)));
+            controls = controls.push(
+                button(save)
+                    .style(look::primary)
+                    .on_press(Input::Review(Save)),
+            );
             if matches!(self.target, Target::Entry | Target::Return) {
                 if matches!(self.target, Target::Entry) {
                     controls = controls.push(
@@ -269,21 +293,23 @@ impl Review {
                     .push(
                         button(text(format!(
                             "Generate with {}",
-                            model.unwrap_or("selected model")
+                            look::short(model.unwrap_or("selected model"), 24)
                         )))
                         .on_press_maybe(model.map(|_| Input::Review(Generate))),
                     )
                     .push(button("Instructions").on_press(Input::Review(Prompt)))
                     .push(button("Requests").on_press(Input::Review(History(None))));
             } else {
-                controls = controls.push(
+                controls = controls.push(look::tooltip(
                     button(if self.hidden {
                         "Include in context"
                     } else {
                         "Hide from context"
                     })
                     .on_press(Input::Review(Hide)),
-                );
+                    "Change model context and close without saving text edits",
+                    true,
+                ));
                 if matches!(self.target, Target::User) {
                     controls =
                         controls.push(button("Resend as branch").on_press(Input::Review(Resend)));
@@ -291,16 +317,37 @@ impl Review {
             }
         }
         let editor = text_editor(&self.draft.content)
+            .id("review-editor")
+            .padding(15)
+            .style(look::editor)
+            .size(17)
+            .placeholder(if matches!(self.target, Target::Entry | Target::Return) {
+                "Write a summary or generate a draft to review…"
+            } else {
+                ""
+            })
             .height(Fill)
             .on_action(|a| Input::Review(Edit(a)))
             .key_binding(|key| crate::editor::key(key, Input::Review(Undo), Input::Review(Redo)));
         let plan = matches!(self.target, Target::Entry).then(|| {
             row![
-                text_input("Sidequest name", &self.name).on_input(|s| Input::Review(Name(s))),
-                text_input("Phases (optional)", &self.phases)
-                    .on_input(|s| Input::Review(Phases(s))),
-                text_input("Messages (optional)", &self.total)
-                    .on_input(|s| Input::Review(Total(s))),
+                iced_widget::column![
+                    look::hint("Sidequest name"),
+                    text_input("Name", &self.name).on_input(|s| Input::Review(Name(s)))
+                ]
+                .spacing(5),
+                iced_widget::column![
+                    look::hint("Phases"),
+                    text_input("Optional", &self.phases).on_input(|s| Input::Review(Phases(s)))
+                ]
+                .spacing(5)
+                .width(128),
+                iced_widget::column![
+                    look::hint("Messages"),
+                    text_input("Optional", &self.total).on_input(|s| Input::Review(Total(s)))
+                ]
+                .spacing(5)
+                .width(128),
             ]
             .spacing(8)
         });
@@ -323,10 +370,20 @@ impl Review {
             ]
             .spacing(5)
         });
-        iced_widget::column![text(title), plan, attached, editor, controls.wrap()]
-            .spacing(12)
-            .height(Fill)
-            .into()
+        iced_widget::column![
+            iced_widget::column![
+                text(title).font(STRONG).size(23),
+                text(details).size(14).color(MUTED)
+            ]
+            .spacing(5),
+            plan,
+            attached,
+            editor,
+            controls.wrap()
+        ]
+        .spacing(12)
+        .height(Fill)
+        .into()
     }
 }
 
