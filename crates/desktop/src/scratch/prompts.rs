@@ -17,6 +17,7 @@ pub enum Tab {
     Tools,
     Preview,
     TextRules,
+    Style,
 }
 #[derive(Clone, Copy, Debug)]
 pub enum Field {

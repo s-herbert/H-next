@@ -45,6 +45,8 @@ A 30-minute `-Mode Timing -Seconds 1800 -Video 2160p60` retest exercised two rec
 
 **UI pass retest.** On 25 December, `-Mode Timing -Seconds 180 -Video 2160p60` submitted 10,771 offscreen draws with simulated audio. It showed 701 of 702 word starts. The missing start fell in the injected 500 ms hold. Outside the hold and cutoff, absolute cue error measured 22.96 ms at p95 and 30.72 ms at worst. No steady audio buffer ran short. This short run did not reproduce the earlier spike.
 
+**Stage font check · 26 December.** With the [bundled fonts](../crates/stage/fonts/README.md), the full Windows check passed 379 tests. The default workspace passed 330 with 23 reserved for the full run. A release run of `-Mode Timing -Seconds 60 -Video 1080p60` presented 221 of 222 word starts. The only missed start fell inside the injected 500 ms hold. Outside the hold and cutoff, absolute error at p95 was 18.51 ms for words and 17.72 ms for the second grapheme. No steady audio buffer ran short. This measures offscreen rendering against simulated audio.
+
 **Remaining spike.** A word appeared an estimated 275 ms late outside the injected stall. The previous draw spent 270 ms getting to submission, followed by an 8 ms GPU wait. The onset callback itself took 10 µs. The [timing check](../crates/desktop/src/window/probe.rs) now separates widget work, submission and GPU wait. See the [follow-up tests](behavioral-discovery.md#recovery-and-integration-checks--24-december) before attributing the spike to a particular subsystem.
 
 **Unverified** for end-to-end sound, model quality and physical display timing. A scheduled frame is not proof that a person heard the corresponding word.

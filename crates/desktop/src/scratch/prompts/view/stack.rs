@@ -79,23 +79,19 @@ impl Scratch {
             .padding([6, 3])
             .width(Fill)
             .on_press(Input::Prompt(OpenBlock(id)));
-            let shift = |icon, down, available: bool, tip: &'static str| {
-                tooltip(
-                    button(glyph(
-                        icon,
-                        16.,
-                        if available {
-                            MUTED
-                        } else {
-                            MUTED.scale_alpha(0.25)
-                        },
-                    ))
-                    .style(look::ghost)
-                    .padding(7)
-                    .on_press_maybe(available.then_some(Input::Prompt(StepBlock(id, down)))),
-                    tip,
-                    false,
-                )
+            let shift = |icon, down, available: bool| {
+                button(glyph(
+                    icon,
+                    16.,
+                    if available {
+                        MUTED
+                    } else {
+                        MUTED.scale_alpha(0.25)
+                    },
+                ))
+                .style(look::ghost)
+                .padding(7)
+                .on_press_maybe(available.then_some(Input::Prompt(StepBlock(id, down))))
             };
             let active: View = if required {
                 tooltip(
@@ -104,25 +100,18 @@ impl Scratch {
                     false,
                 )
             } else {
-                tooltip(
-                    checkbox(b.enabled)
-                        .size(18)
-                        .on_toggle(move |on| Input::Prompt(EnableBlock(id, on))),
-                    if b.enabled {
-                        "Disable in draft"
-                    } else {
-                        "Enable in draft"
-                    },
-                    false,
-                )
+                checkbox(b.enabled)
+                    .size(18)
+                    .on_toggle(move |on| Input::Prompt(EnableBlock(id, on)))
+                    .into()
             };
             rows = rows.push(
                 row![
                     Space::new().width(if b.group.is_some() { 17. } else { 0. }),
                     active,
                     label,
-                    shift(Icon::Up, false, i > 0, "Move up"),
-                    shift(Icon::Down, true, i + 1 < blocks.len(), "Move down"),
+                    shift(Icon::Up, false, i > 0),
+                    shift(Icon::Down, true, i + 1 < blocks.len()),
                 ]
                 .align_y(Center)
                 .spacing(6)
@@ -193,16 +182,9 @@ impl Scratch {
         ]
         .align_y(Center)
         .spacing(6);
-        column![
-            picker,
-            filter,
-            list(rows),
-            add,
-            hint("Open a prompt to edit. Save the preset to apply changes."),
-            footer
-        ]
-        .height(Fill)
-        .spacing(10)
-        .into()
+        column![picker, filter, list(rows), add, footer]
+            .height(Fill)
+            .spacing(10)
+            .into()
     }
 }

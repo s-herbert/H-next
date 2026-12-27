@@ -407,21 +407,16 @@ impl Panel {
         ]
         .spacing(12)
         .align_y(Center);
-        let choices = row![
-            button(if self.looking_up() {
-                "Cancel lookup"
-            } else {
-                "Load voices & models"
-            })
-            .on_press(Sound(Lookup)),
-            hint("Use your key to fetch lists from ElevenLabs, or enter IDs below.").width(Fill)
-        ]
-        .spacing(12)
-        .align_y(Center);
+        let choices = button(if self.looking_up() {
+            "Cancel lookup"
+        } else {
+            "Load voices & models"
+        })
+        .on_press(Sound(Lookup));
         let ids = row![
             column![
                 text("Voice ID"),
-                text_input("Enter a voice ID", &cfg.voice).on_input(|s| Sound(SetVoice(s))),
+                text_input("", &cfg.voice).on_input(|s| Sound(SetVoice(s))),
                 (!directory.voices.is_empty()).then(|| pick_list(
                     directory.voices.as_slice(),
                     directory.voices.iter().find(|v| v.id == cfg.voice).cloned(),
@@ -434,7 +429,7 @@ impl Panel {
             .width(Fill),
             column![
                 text("Model ID"),
-                text_input("Enter a model ID", &cfg.model).on_input(|s| Sound(SetModel(s))),
+                text_input("", &cfg.model).on_input(|s| Sound(SetModel(s))),
                 (!directory.models.is_empty()).then(|| pick_list(
                     directory.models.as_slice(),
                     directory.models.iter().find(|v| v.id == cfg.model).cloned(),

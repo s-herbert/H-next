@@ -5,15 +5,12 @@ use iced_widget::column;
 use look::{DEEP, RED, WARN, tooltip};
 use quick::Control as Quick;
 
-fn action(id: Icon, label: &'static str, command: Input) -> View<'static> {
-    tooltip(
-        button(glyph(id, 19., INK))
-            .padding(8)
-            .style(look::ghost)
-            .on_press(command),
-        label,
-        true,
-    )
+fn action(id: Icon, command: Input, ink: Color) -> View<'static> {
+    button(glyph(id, 19., ink))
+        .padding(8)
+        .style(look::ghost)
+        .on_press(command)
+        .into()
 }
 
 impl Scratch {
@@ -27,13 +24,9 @@ impl Scratch {
                 button(text(label).size(13))
                     .on_press_maybe(view)
                     .padding([5, 8]),
-                tooltip(
-                    button(glyph(Icon::Close, 15., INK))
-                        .padding(6)
-                        .on_press(remove),
-                    "Remove attachment",
-                    true
-                ),
+                button(glyph(Icon::Close, 15., INK))
+                    .padding(6)
+                    .on_press(remove),
             ]
             .align_y(Vertical::Center)
             .spacing(2)
@@ -121,7 +114,7 @@ impl Scratch {
                     .padding([3, 8])
                     .style(look::ghost)
                     .on_press(Input::Review(Action::Open(Target::User))),
-                "Edit the message that prompted this reply",
+                "Edit message",
                 true,
             ))
         } else {
@@ -132,72 +125,61 @@ impl Scratch {
     fn draft_row(&self) -> View<'_> {
         let attach = action(
             Icon::Attach,
-            "Attach a file",
             Input::Files(files::Action::Choose(crate::files::Kind::Attachment)),
+            INK,
         );
         let mic = self.state.dictation_enabled.then(|| {
             if self.mic.is_some() {
-                tooltip(
-                    button(glyph(Icon::Check, 19., ACCENT))
-                        .padding(8)
-                        .style(look::selected)
-                        .on_press(Input::Dictate),
-                    "Finish dictation",
-                    true,
-                )
+                button(glyph(Icon::Check, 19., ACCENT))
+                    .padding(8)
+                    .style(look::selected)
+                    .on_press(Input::Dictate)
+                    .into()
             } else {
-                action(Icon::Mic, "Dictate", Input::Dictate)
+                action(Icon::Mic, Input::Dictate, INK)
             }
         });
         let queued = self.queued();
         let active = self.state.active.is_some();
-        let follow = if let Some(s) = self.state.series {
-            tooltip(
-                button(text(format!("End ×{}", s.remaining)).size(13))
-                    .padding([7, 8])
-                    .on_press(Input::Quick(Quick::Cancel)),
-                "End the automatic series",
-                true,
-            )
+        let follow: View = if let Some(s) = self.state.series {
+            button(text(format!("End ×{}", s.remaining)).size(13))
+                .padding([7, 8])
+                .on_press(Input::Quick(Quick::Cancel))
+                .into()
         } else if queued {
-            tooltip(
-                button("Edit").padding([7, 9]).on_press(Input::Recall),
-                "Recall queued message   ·   ↑",
-                true,
-            )
+            button("Edit")
+                .padding([7, 9])
+                .on_press(Input::Recall)
+                .into()
         } else if self.shown().is_some() && self.mic.is_none() && self.state.replay.is_none() {
-            action(
-                Icon::Continue,
-                "Continue with one more reply",
-                Input::Quick(Quick::Once),
+            tooltip(
+                action(Icon::Continue, Input::Quick(Quick::Once), INK),
+                "Generate next reply",
+                true,
             )
         } else {
             Space::new().into()
         };
-        let (verb, hint) = if queued {
-            ("Steer", "Interrupt with the queued message")
+        let verb = if queued {
+            "Steer"
         } else if active {
-            ("Queue", "Send after this turn   ·   Enter")
+            "Queue"
         } else {
-            ("", "Send   ·   Enter    /    New line   ·   Shift + Enter")
+            ""
         };
         let ready = self.mic.is_none()
             && (queued || !self.active.composer.content.is_empty() || self.staged_count() > 0);
-        let send = tooltip(
-            button(
-                row![
-                    (!verb.is_empty()).then(|| text(verb).size(14).font(STRONG)),
-                    glyph(Icon::Send, 18., if ready { DEEP } else { MUTED })
-                ]
-                .spacing(5)
-                .align_y(Vertical::Center),
-            )
-            .style(look::primary)
-            .padding(11)
-            .on_press_maybe(ready.then_some(Input::Send)),
-            hint,
-            true,
-        );
+        let send = button(
+            row![
+                (!verb.is_empty()).then(|| text(verb).size(14).font(STRONG)),
+                glyph(Icon::Send, 18., if ready { DEEP } else { MUTED })
+            ]
+            .spacing(5)
+            .align_y(Vertical::Center),
+        )
+        .style(look::primary)
+        .padding(11)
+        .on_press_maybe(ready.then_some(Input::Send));
         // Keep siblings stable as dictation, attachments, and queue state
         // change. Recreating the editor's widget loses focus and IME state.
         row![
@@ -217,8 +199,7 @@ impl Scratch {
             // A second Enter goes to the live turn even after changing the
             // next model. Show that destination before any extra hints.
             let target = &self.state.steer_target;
-            let next = &self.active.plan.route;
-            let line = row![
+            row![
                 text("Queued").size(13).font(STRONG).color(ACCENT),
                 text(format!(
                     "Enter steers {}",
@@ -229,15 +210,7 @@ impl Scratch {
                 .width(Fill)
             ]
             .spacing(10)
-            .align_y(Vertical::Center);
-            tooltip(
-                line,
-                format!(
-                    "Wait to send to {} / {}. Press Enter to interrupt and send to {target}.",
-                    next.provider, next.model
-                ),
-                true,
-            )
+            .align_y(Vertical::Center)
         });
         let dictating = self.mic.as_ref().map(|_| {
             row![
@@ -274,32 +247,36 @@ impl Scratch {
         }
         let index = self.active.index;
         let card = &self.active.card;
-        let step = |id: Icon, dir: isize, enabled: bool, label| {
-            tooltip(
-                button(glyph(id, 16., if enabled { INK } else { look::DIM }))
-                    .padding([5, 8])
-                    .style(look::ghost)
-                    .on_press_maybe(enabled.then_some(Input::Page(dir))),
-                label,
-                true,
-            )
+        let step = |id: Icon, dir: isize, enabled: bool| {
+            button(glyph(
+                id,
+                16.,
+                if enabled {
+                    self.stage_ink(INK)
+                } else {
+                    look::DIM
+                },
+            ))
+            .padding([5, 8])
+            .style(look::ghost)
+            .on_press_maybe(enabled.then_some(Input::Page(dir)))
         };
         let alt = card.alternatives.len();
         Some(
             row![
-                step(Icon::Up, -1, index > 0, "Previous reply   ·   ↑"),
+                step(Icon::Up, -1, index > 0),
                 text(format!("{} / {total}", index + 1))
                     .font(STRONG)
-                    .color(MUTED)
+                    .color(self.stage_ink(MUTED))
                     .size(13),
-                step(Icon::Down, 1, index + 1 < total, "Next reply   ·   ↓"),
-                (alt > 1).then(|| tooltip(
-                    button(text(format!("Alt {} / {alt}", card.position + 1)).size(13))
-                        .padding([4, 7])
-                        .on_press_maybe((!self.running()).then_some(Input::Swipe(1))),
-                    "Next alternative   ·   ←  →",
-                    true
-                ))
+                step(Icon::Down, 1, index + 1 < total),
+                (alt > 1).then(|| button(
+                    text(format!("Alt {} / {alt}", card.position + 1))
+                        .size(13)
+                        .color(self.stage_ink(INK))
+                )
+                .padding([4, 7])
+                .on_press_maybe((!self.running()).then_some(Input::Swipe(1))))
             ]
             .align_y(Vertical::Center)
             .spacing(1)
@@ -329,75 +306,61 @@ impl Scratch {
             next
         };
         let setup_model = route.provider == "unconfigured" && !self.quick.open;
-        let quick = tooltip(
-            button(
-                row![
-                    glyph(
-                        if self.quick.open {
-                            Icon::Down
-                        } else {
-                            Icon::Up
-                        },
-                        14.,
-                        ACCENT
-                    ),
-                    text(next).size(13).font(STRONG).wrapping(Wrapping::None)
-                ]
-                .align_y(Vertical::Center)
-                .spacing(6),
-            )
-            .clip(true)
-            .padding([5, 7])
-            .style(look::ghost)
-            .on_press(if setup_model {
-                Input::Section(settings::Page::Setup(prompts::Tab::Model))
-            } else {
-                Input::Quick(Quick::Toggle)
-            }),
-            if setup_model {
-                "Choose a provider and model"
-            } else {
-                "Quick settings   ·   Next model, voice, captions and continuations"
-            },
-            true,
-        );
+        let ink = self.stage_ink(INK);
+        let muted = self.stage_ink(MUTED);
+        let quick = button(
+            row![
+                glyph(
+                    if self.quick.open {
+                        Icon::Down
+                    } else {
+                        Icon::Up
+                    },
+                    14.,
+                    self.stage_ink(ACCENT)
+                ),
+                text(next)
+                    .size(13)
+                    .color(ink)
+                    .font(STRONG)
+                    .wrapping(Wrapping::None)
+            ]
+            .align_y(Vertical::Center)
+            .spacing(6),
+        )
+        .clip(true)
+        .padding([5, 7])
+        .style(look::ghost)
+        .on_press(if setup_model {
+            Input::Section(settings::Page::Setup(prompts::Tab::Model))
+        } else {
+            Input::Quick(Quick::Toggle)
+        });
         let child = self.active.parent.is_some();
         let side = if !self.running() && (child || self.shown().is_some()) {
-            let quest = action(
-                Icon::Quest,
-                if child {
-                    "Sidequest context"
-                } else {
-                    "Start a sidequest"
-                },
-                Input::Review(Action::Open(Target::Entry)),
-            );
+            let quest = action(Icon::Quest, Input::Review(Action::Open(Target::Entry)), ink);
             let quests = if child {
                 row![
-                    quest,
-                    action(
-                        Icon::Left,
-                        "Pause sidequest and go back to parent",
-                        Input::Review(Action::PauseQuest)
-                    ),
+                    tooltip(quest, "Sidequest context", true),
                     tooltip(
-                        button(text("Return").size(13))
-                            .padding([5, 7])
-                            .style(look::ghost)
-                            .on_press(Input::Review(Action::Open(Target::Return))),
-                        "Review return to parent",
+                        action(Icon::Left, Input::Review(Action::PauseQuest), ink),
+                        "Pause and return to parent",
                         true
-                    )
+                    ),
+                    button(text("Return").size(13).color(ink))
+                        .padding([5, 7])
+                        .style(look::ghost)
+                        .on_press(Input::Review(Action::Open(Target::Return)))
                 ]
                 .align_y(Vertical::Center)
             } else if narrow {
-                row![quest]
+                row![tooltip(quest, "Sidequest", true)]
             } else {
                 row![
                     button(
                         row![
-                            glyph(Icon::Quest, 16., MUTED),
-                            text("Sidequest").size(13).color(MUTED)
+                            glyph(Icon::Quest, 16., muted),
+                            text("Sidequest").size(13).color(muted)
                         ]
                         .spacing(6)
                         .align_y(Vertical::Center)

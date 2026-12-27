@@ -143,6 +143,12 @@ const TOPICS: &[Topic] = &[
         "rewrite regex send display find replace regular expression",
     ),
     topic(
+        Setup(Tab::Style),
+        "",
+        "Style   /   Reply and background colors",
+        "appearance theme colours text messages gradient base accent pink blue stage backdrop bg",
+    ),
+    topic(
         Voice,
         "",
         "Voice   /   Caption size and motion",
@@ -268,14 +274,11 @@ impl Search {
         use Input::Settings;
         use look::{button, text_input};
         let hits = &self.results;
-        let mut search = text_input(
-            "Find a setting   ·   Try pitch or model variants",
-            &self.query,
-        )
-        .id("settings-search")
-        .on_input(|s| Settings(Filter(s)))
-        .size(20)
-        .padding(12);
+        let mut search = text_input("Search", &self.query)
+            .id("settings-search")
+            .on_input(|s| Settings(Filter(s)))
+            .size(20)
+            .padding(12);
         let available = |i: usize| !matches!(TOPICS[i].page, Files) || !state.busy();
         if let Some(&i) = hits.get(self.selected)
             && available(i)
@@ -284,7 +287,7 @@ impl Search {
         }
         let mut results = column![].spacing(6);
         if hits.is_empty() {
-            results = results.push(text("No matching setting. Try a shorter name."));
+            results = results.push(text("No matching settings"));
         }
         // Keep keyboard navigation visible even on a small window.
         let page = self.selected / 6;
@@ -319,13 +322,10 @@ impl Search {
                 scrollable(results).height(Fill),
                 state.storage_status().map(|message| text(message).size(15)),
                 row![
-                    text(format!(
-                        "{} results    ·    ↑ ↓ select    ·    Enter opens",
-                        hits.len()
-                    ))
-                    .size(14)
-                    .color(look::MUTED)
-                    .width(Fill),
+                    text(format!("{} results", hits.len()))
+                        .size(14)
+                        .color(look::MUTED)
+                        .width(Fill),
                     button("Previous").on_press_maybe((page > 0).then_some(Settings(Step(-6)))),
                     button("Next")
                         .on_press_maybe(((page + 1) * 6 < hits.len()).then_some(Settings(Step(6))))
@@ -442,6 +442,11 @@ fn only_matching_controls_open_and_the_query_stays_out_of_the_draft() -> Result<
     let i = scratch.settings.as_ref().unwrap().results[0];
     scratch.handle(Settings(Open(i)))?;
     assert_eq!(scratch.active.prompts.tab, Tab::Stack);
+    scratch.handle(Settings(Toggle))?;
+    scratch.handle(Settings(Filter("background".into())))?;
+    let i = scratch.settings.as_ref().unwrap().results[0];
+    scratch.handle(Settings(Open(i)))?;
+    assert_eq!(scratch.workspace_page(), Some(Page::Setup(Tab::Style)));
     assert_eq!(scratch.composed(), "private first draft");
     assert!(!scratch.running());
     Ok(())

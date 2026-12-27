@@ -174,19 +174,12 @@ impl Listening<'_> {
                 _ if removing => "Release to remove",
                 _ if dragging.is_some() => "Move above",
                 Some(Keep) => "Keep current only",
-                Some(Shuffle) => "Shuffle",
-                Some(Settings) => "Open player",
                 Some(LoopMode) => match item.repeat {
                     Repeat::Off => "Repeat off",
                     Repeat::One => "Repeat one",
                     Repeat::All => "Repeat all",
                 },
-                Some(Track(_)) => "Double-click to play",
-                Some(Title) if self.pinned => "Unpin playlist",
-                Some(Title) => "Pin playlist",
-                Some(Clock) if self.remaining => "Show elapsed",
-                Some(Clock) => "Time remaining",
-                _ if self.offset > 0 => "Scroll for next",
+                Some(Title) if self.pinned => "Pinned",
                 _ => "",
             };
             if !help.is_empty() {
@@ -262,13 +255,6 @@ impl Listening<'_> {
             let hint = match hit {
                 Some(Clear) if armed => "Confirm",
                 Some(Clear) => "Clear all",
-                Some(Back) if held == hit => "Previous",
-                Some(Forward) if held == hit => "Next",
-                Some(Back) if item.labels.len() > 1 => "Hold for prev",
-                Some(Forward) if item.labels.len() > 1 => "Hold for next",
-                Some(Play) if item.running => "Pause",
-                Some(Play) => "Play",
-                Some(Stop) => "Stop",
                 _ => "",
             };
             if !hint.is_empty() {

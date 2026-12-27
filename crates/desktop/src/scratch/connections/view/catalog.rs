@@ -27,9 +27,9 @@ impl Panel {
             } else if !self.directory.note.is_empty() {
                 &self.directory.note
             } else if router {
-                "Browse the public list without sharing a key or messages."
+                "Public directory · No key or messages sent"
             } else {
-                "Make sure the local server is running. No key or messages are sent."
+                "Local lookup · No key or messages sent"
             };
             return body.push(fetch).push(hint(message)).into();
         }

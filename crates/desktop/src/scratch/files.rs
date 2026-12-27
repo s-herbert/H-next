@@ -262,7 +262,7 @@ impl Files {
             content = content.push(look::section(options).id("files-backups"));
         }
         let lookup = ready && !self.query.trim().is_empty();
-        let search = text_input("Filter titles or search messages", &self.query)
+        let search = text_input("Filter titles", &self.query)
             .id("library-search")
             .on_input(|s| Files(Search(s)))
             .on_submit_maybe(lookup.then_some(Files(Find)));
@@ -280,7 +280,7 @@ impl Files {
         if self.searched {
             let title = match self.hits.len() {
                 0 => "No messages found in main conversations",
-                100 => "Top 100 matches   ·   Open a conversation to search its full history",
+                100 => "Top 100 matches",
                 _ => "Messages in main conversations",
             };
             rows = rows.push(hint(title));
@@ -300,7 +300,7 @@ impl Files {
             let total = matches.clone().count();
             let page = self.page.min(total.saturating_sub(1) / PAGE);
             if total == 0 {
-                rows = rows.push(hint("No titles match. Try searching messages instead."));
+                rows = rows.push(hint("No matching titles"));
             }
             if total > PAGE {
                 rows = rows.push(

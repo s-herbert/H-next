@@ -641,7 +641,7 @@ impl Scratch {
                 }
                 self.prompt(prompts::Control::Toggle(prompts::Flag::StackLocal, false))?;
                 self.save_preset()?;
-                self.active.status = "Preset saved. Choose Use model when ready.".into();
+                self.active.status = "Preset saved".into();
             }
             Pick(id) => panel.pick(&id)?,
             CopyRates(id) => {

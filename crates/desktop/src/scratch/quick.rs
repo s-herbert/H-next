@@ -184,14 +184,10 @@ impl Scratch {
             ]
             .spacing(4)
         });
-        let close = look::tooltip(
-            button(glyph(Icon::Close, 16., MUTED))
-                .padding(7)
-                .style(look::ghost)
-                .on_press(Quick(Toggle)),
-            "Close quick settings",
-            true,
-        );
+        let close = button(glyph(Icon::Close, 16., MUTED))
+            .padding(7)
+            .style(look::ghost)
+            .on_press(Quick(Toggle));
         let next = row![
             look::heading("Next turn"),
             container(models).width(Fill),

@@ -55,27 +55,11 @@ impl Scratch {
         column![tabs, body].height(Fill).spacing(14).into()
     }
     fn empty_player(&self) -> MediaElement<'_> {
-        let (title, subtitle) = match self.media.slot {
-            VIDEO => (
-                "Watch a local video",
-                "Drop a video or a local playlist here.",
-            ),
-            LISTENING => (
-                "Listen together",
-                "Drop music or a local playlist here. Playback controls appear next to the conversation.",
-            ),
-            _ => (
-                "Add background audio",
-                "Drop a local file or playlist here. Both ambient tracks can play alongside music and video.",
-            ),
-        };
         let content = column![
-            heading(title),
-            text(subtitle).color(look::MUTED),
             self.player_files(),
-            hint("Playlists stay in this conversation. Prompt variables can share file names and playback details with the model.")
+            hint("Prompt variables can share filenames and playback details with the model.")
         ]
-        .spacing(14);
+        .spacing(12);
         scrollable(content).spacing(6).height(Fill).into()
     }
     fn player_files(&self) -> MediaElement<'static> {
@@ -96,12 +80,9 @@ impl Scratch {
         }
         row![
             button("Add…").on_press(Input::Media(Control::Choose(false))),
-            tip(
-                button("Replace…")
-                    .style(look::ghost)
-                    .on_press(Input::Media(Control::Choose(true))),
-                "Open a file or playlist in place of this playlist"
-            )
+            button("Replace…")
+                .style(look::ghost)
+                .on_press(Input::Media(Control::Choose(true)))
         ]
         .spacing(7)
         .into()
@@ -135,9 +116,9 @@ impl Scratch {
         ]
         .spacing(8);
         let effect = if list.replace || empty {
-            "Check these paths before loading. The first item will start playing."
+            "Playback starts with the first item."
         } else {
-            "Check these paths before adding them. The current item will keep its place."
+            "Current track unchanged."
         };
         section(
             column![
@@ -214,10 +195,10 @@ impl Scratch {
             .align_y(Center),
         );
         let transport = row![
-            action(Icon::Previous, "Previous", Control::Apply(Command::Prev)),
+            action(Icon::Previous, Control::Apply(Command::Prev)),
             self.media_play(slot),
-            action(Icon::Next, "Next", Control::Apply(Command::Next)),
-            action(Icon::Stop, "Stop and rewind", Control::Apply(Command::Stop)),
+            action(Icon::Next, Control::Apply(Command::Next)),
+            action(Icon::Stop, Control::Apply(Command::Stop)),
             self.media_loop(slot),
         ]
         .align_y(Center)
@@ -264,11 +245,7 @@ impl Scratch {
         let mut tools = row![self.player_files()].spacing(6).align_y(Center);
         if n > 1 {
             tools = tools
-                .push(action(
-                    Icon::Shuffle,
-                    "Shuffle playlist",
-                    Control::Apply(Command::Shuffle),
-                ))
+                .push(action(Icon::Shuffle, Control::Apply(Command::Shuffle)))
                 .push(tip(
                     button(text("Keep current").size(13))
                         .style(look::ghost)
@@ -324,10 +301,9 @@ impl Scratch {
                     title,
                     shift(Icon::Up, "Move earlier", i.checked_sub(1)),
                     shift(Icon::Down, "Move later", (i + 1 < n).then_some(i + 1)),
-                    action(
-                        Icon::Close,
-                        "Remove from playlist",
-                        Control::Apply(Command::Remove(i))
+                    tip(
+                        action(Icon::Close, Control::Apply(Command::Remove(i))),
+                        "Remove from playlist"
                     )
                 ]
                 .align_y(Center)
@@ -392,15 +368,8 @@ impl Scratch {
     fn frame_settings(&self) -> MediaElement<'_> {
         let m = &self.state.media;
         if m.picture.is_none() {
-            let message = if m.decks[VIDEO].waiting {
-                "Loading video…"
-            } else {
-                "Play the video to preview and share a frame."
-            };
-            return column![heading("Video preview"), hint(message)]
-                .spacing(8)
-                .into();
-        };
+            return Space::new().into();
+        }
         // The drawer sits beside the playing scene. Keep a single stage
         // primitive per frame, including while a live caption is visible.
         let cinema = if self.media.cinema {
@@ -414,7 +383,7 @@ impl Scratch {
             .on_press(Input::Media(Control::Cinema));
         let attachment = column![
             row![heading("Video frame").width(Fill), focus].align_y(Center),
-            hint("Attach the current frame to your next message. Display time is estimated."),
+            hint("Frame time is approximate."),
             button("Attach frame").on_press_maybe(
                 (!self.running() && !self.media.working())
                     .then_some(Input::Media(Control::Capture))

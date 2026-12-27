@@ -8,14 +8,12 @@ use look::{Icon, button, icon};
 pub(super) fn tip<'a>(content: impl Into<MediaElement<'a>>, label: &'a str) -> MediaElement<'a> {
     look::tooltip(content, label, true)
 }
-pub(super) fn action(glyph: Icon, label: &'static str, control: Control) -> MediaElement<'static> {
-    tip(
-        button(icon(glyph))
-            .padding(5)
-            .style(look::ghost)
-            .on_press(Input::Media(control)),
-        label,
-    )
+pub(super) fn action(glyph: Icon, control: Control) -> MediaElement<'static> {
+    button(icon(glyph))
+        .padding(5)
+        .style(look::ghost)
+        .on_press(Input::Media(control))
+        .into()
 }
 pub(super) fn track_style(theme: &Theme, status: slider::Status) -> slider::Style {
     let mut style = slider::default(theme, status);
@@ -44,18 +42,16 @@ pub(super) fn time_width(duration: i64) -> u32 {
 
 impl Scratch {
     pub(super) fn media_play(&self, slot: usize) -> MediaElement<'static> {
-        let (glyph, label, command) = if self.state.media.decks[slot].running {
-            (Icon::Pause, "Pause this source", Command::Pause)
+        let (glyph, command) = if self.state.media.decks[slot].running {
+            (Icon::Pause, Command::Pause)
         } else {
-            (Icon::Play, "Play this source", Command::Play)
+            (Icon::Play, Command::Play)
         };
-        tip(
-            button(icon(glyph))
-                .padding(5)
-                .style(look::selected)
-                .on_press(Input::Media(Control::At(slot, command))),
-            label,
-        )
+        button(icon(glyph))
+            .padding(5)
+            .style(look::selected)
+            .on_press(Input::Media(Control::At(slot, command)))
+            .into()
     }
     pub(super) fn media_mute(&self, slot: usize) -> MediaElement<'static> {
         let muted = self.state.media.decks[slot].muted;
@@ -64,13 +60,11 @@ impl Scratch {
         } else {
             icon(Icon::Volume)
         };
-        tip(
-            button(symbol)
-                .padding(5)
-                .style(look::ghost)
-                .on_press(Input::Media(Control::At(slot, Command::Mute(!muted)))),
-            if muted { "Unmute" } else { "Mute" },
-        )
+        button(symbol)
+            .padding(5)
+            .style(look::ghost)
+            .on_press(Input::Media(Control::At(slot, Command::Mute(!muted))))
+            .into()
     }
     pub(super) fn media_volume(&self, slot: usize) -> slider::Slider<'_, u32, Input, Theme> {
         slider(0..=1000, self.state.media.decks[slot].volume, move |v| {
@@ -95,30 +89,24 @@ impl Scratch {
         if self.state.media.decks[slot].repeat != Repeat::Off {
             toggle = toggle.style(look::selected);
         }
-        tip(toggle, "Repeat one track, all tracks or none")
+        toggle.into()
     }
     fn skip_seconds(&self, slot: usize, forward: bool) -> MediaElement<'static> {
         let delta = if forward { 10_000_000 } else { -10_000_000 };
         let target = self.state.media.decks[slot].position + delta;
-        tip(
-            button(
-                text(if forward { "+10" } else { "−10" })
-                    .size(13)
-                    .width(28)
-                    .center(),
-            )
-            .padding([5, 2])
-            .style(look::ghost)
-            .on_press(Input::Media(Control::At(
-                slot,
-                Command::Seek(target.max(0)),
-            ))),
-            if forward {
-                "Forward 10 seconds"
-            } else {
-                "Back 10 seconds"
-            },
+        button(
+            text(if forward { "+10" } else { "−10" })
+                .size(13)
+                .width(28)
+                .center(),
         )
+        .padding([5, 2])
+        .style(look::ghost)
+        .on_press(Input::Media(Control::At(
+            slot,
+            Command::Seek(target.max(0)),
+        )))
+        .into()
     }
     fn track_clock(&self, slot: usize) -> MediaElement<'static> {
         let pos = self.position(slot);
@@ -131,23 +119,17 @@ impl Scratch {
         } else {
             format_time(pos)
         };
-        tip(
-            button(
-                text(time)
-                    .size(12)
-                    .width(time_width(end) + 7)
-                    .align_x(Right)
-                    .color(look::MUTED),
-            )
-            .padding([1, 4])
-            .style(look::ghost)
-            .on_press(Input::Media(Control::Remaining(slot))),
-            if remaining {
-                "Show elapsed time"
-            } else {
-                "Show time remaining"
-            },
+        button(
+            text(time)
+                .size(12)
+                .width(time_width(end) + 7)
+                .align_x(Right)
+                .color(look::MUTED),
         )
+        .padding([1, 4])
+        .style(look::ghost)
+        .on_press(Input::Media(Control::Remaining(slot)))
+        .into()
     }
     pub(crate) fn listening_seek(&self) -> Option<MediaElement<'_>> {
         self.seek_bar(LISTENING, true)
@@ -157,13 +139,12 @@ impl Scratch {
         let name = item.labels.get(item.index)?;
         let at = |cmd| Control::At(VIDEO, cmd);
         let mut controls = row![
-            action(
-                Icon::Film,
-                "Video settings and playlist",
-                Control::OpenPlayer(VIDEO)
+            tip(
+                action(Icon::Film, Control::OpenPlayer(VIDEO)),
+                "Video settings"
             ),
             self.media_play(VIDEO),
-            action(Icon::Stop, "Stop video", at(Command::Stop)),
+            action(Icon::Stop, at(Command::Stop)),
             self.skip_seconds(VIDEO, false),
             self.skip_seconds(VIDEO, true),
         ]
@@ -171,8 +152,8 @@ impl Scratch {
         .spacing(2);
         if item.labels.len() > 1 {
             controls = controls
-                .push(action(Icon::Previous, "Previous video", at(Command::Prev)))
-                .push(action(Icon::Next, "Next video", at(Command::Next)));
+                .push(action(Icon::Previous, at(Command::Prev)))
+                .push(action(Icon::Next, at(Command::Next)));
         }
         let center = if let Some(error) = item.error {
             tip(
@@ -210,14 +191,13 @@ impl Scratch {
             .push(self.media_mute(VIDEO))
             .push(self.media_volume(VIDEO).width(62));
         if self.state.media.picture.is_some() {
-            controls = controls.push(action(
-                Icon::Fullscreen,
+            controls = controls.push(tip(
+                action(Icon::Fullscreen, Control::Cinema),
                 if self.media.cinema {
                     "Show reply over video"
                 } else {
                     "Show video only"
                 },
-                Control::Cinema,
             ));
         }
         Some(opaque(

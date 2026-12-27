@@ -75,7 +75,7 @@ impl Scratch {
                 (Edge::Left, Horizontal::Left, Icon::Left, -1),
                 (Edge::Right, Horizontal::Right, Icon::Right, 1),
             ] {
-                let arrow = button(glyph(id, 24., INK))
+                let arrow = button(glyph(id, 24., self.stage_ink(INK)))
                     .padding(10)
                     .style(look::ghost)
                     .on_press(Input::Swipe(dir));

@@ -127,6 +127,9 @@ pub(super) fn tooltip<'a>(
             Position::Bottom
         },
     )
+    // Only retain tips for controls where scope or consequences are
+    // unclear. A pointer passing over the stage should not summon one.
+    .delay(std::time::Duration::from_millis(900))
     .padding(8)
     .gap(7)
     .snap_within_viewport(true)

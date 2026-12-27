@@ -33,6 +33,12 @@ The character speaks at a natural pace even with voice playback off. Captions ca
 
 Caption timing is a core quality requirement. Keep the highlighted words aligned with the voice over a whole session, even after pauses or changes in speed. When a reply finishes, its spoken passages read as one assistant message.
 
+## Trust familiar controls
+
+Aim for the ease of a media player. A play button needs no explanation. Give each common action one obvious home and show its state there. Once someone chooses a model, its name replaces **Choose model** under the composer.
+
+If a control needs a sentence to explain it, reconsider its label, placement or behavior first. Reserve brief help for something the user could reasonably miss, like which actions a stop cancels. Show costs, privacy choices and irreversible consequences where the decision happens. Keep accessible names and keyboard support even when the screen is quiet.
+
 ## What to keep from H
 
 For the first usable Rust interface, follow the [UI pass brief](ui-pass.md).

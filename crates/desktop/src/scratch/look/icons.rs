@@ -45,6 +45,7 @@ pub(in crate::scratch) enum Icon {
     Tool,
     Values,
     Text,
+    Palette,
     Check,
     #[cfg(feature = "media")]
     List,
@@ -296,6 +297,16 @@ fn outline(id: Icon) -> PathBuilder {
         Values => {
             path!(9,4;6,4;6,10;3,12;6,14;6,20;9,20);
             path!(15,4;18,4;18,10;21,12;18,14;18,20;15,20);
+        }
+        Palette => {
+            p.move_to(12., 2.);
+            p.cubic_to(6., 2., 2., 6., 2., 12.);
+            p.cubic_to(2., 18., 7., 22., 12., 22.);
+            p.cubic_to(17., 22., 10., 15., 16., 15.);
+            p.cubic_to(26., 16., 22., 2., 12., 2.);
+            for (x, y) in [(7., 12.), (10., 7.5), (15.5, 8.)] {
+                p.push_circle(x, y, 0.85);
+            }
         }
         Text => {
             path!(4,8;4,5;20,5;20,8);

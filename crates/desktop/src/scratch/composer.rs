@@ -147,11 +147,7 @@ impl Scratch {
         let navigate = self.active.composer.content.is_empty() && !self.chrome.composing;
         text_editor(&self.active.composer.content)
             .id("composer")
-            .placeholder(if queued {
-                "Enter to steer  ·  Up to edit"
-            } else {
-                "Say something…"
-            })
+            .placeholder(if queued { "" } else { "Say something…" })
             .padding([9, 4])
             .size(17)
             .min_height(20.)

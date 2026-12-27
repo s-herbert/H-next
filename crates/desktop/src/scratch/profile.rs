@@ -32,7 +32,7 @@ impl Scratch {
     }
     fn open(profile: Option<Profile>) -> Result<Self> {
         let db = Host::new(profile.as_ref())?;
-        let (prior, config, mix, (size, reduced)) = db.run(|h| {
+        let (prior, config, mix, (size, reduced), colors) = db.run(|h| {
             let (config, mix) = h.sound();
             Ok((
                 h.db.resume_call()?,
@@ -40,6 +40,8 @@ impl Scratch {
                 mix,
                 h.db.preference::<(i32, bool)>("presentation")?
                     .unwrap_or((80, false)),
+                h.db.preference::<style::Appearance>(style::KEY)?
+                    .unwrap_or_default(),
             ))
         })?;
         let active = match prior {
@@ -70,6 +72,7 @@ impl Scratch {
             map: None,
             db,
             sound: sound::Panel::new(config, mix),
+            style: style::Panel::new(colors),
             active,
             parked: Default::default(),
             state,
@@ -102,7 +105,7 @@ impl Scratch {
         use std::time::Duration;
         if self.polling() {
             Some(Duration::from_millis(8))
-        } else if self.needs_save() || self.state.saving {
+        } else if self.needs_save() || self.style.save.is_some() || self.state.saving {
             Some(Duration::from_millis(100))
         } else if self.state.plugin.activation != 0 {
             // An idle helper can exit while it has no sound to render.
@@ -196,6 +199,7 @@ impl Drop for Scratch {
         }
         let _ = self.persist_composer();
         let _ = self.persist_ui();
+        let _ = self.save_style();
         if !self.active.deck.is_empty() {
             self.schedule_backup()
         }

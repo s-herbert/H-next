@@ -66,7 +66,7 @@ fn disclosure(label: &'static str, open: bool, msg: Control) -> View<'static> {
 impl Panel {
     fn providers(&self) -> View<'_> {
         let Some(active) = self.service else {
-            let mut list = column![heading("Choose a provider")].spacing(4);
+            let mut list = column![heading("Providers")].spacing(4);
             for &service in SERVICES {
                 let label = service.spec().label;
                 let (name, note) = label.split_once("  ·  ").unwrap_or((label, ""));
@@ -145,7 +145,11 @@ impl Panel {
         ) {
             body = body.push(self.catalog_panel());
             if self.capabilities.is_some_and(|v| !v.tools) {
-                body=body.push(text("This model has no listed tool support. Choose another for live speech and actions.").size(13).color(look::WARN));
+                body = body.push(
+                    text("No listed tool support for speech or actions.")
+                        .size(13)
+                        .color(look::WARN),
+                );
             }
         }
         body.into()
@@ -246,18 +250,16 @@ impl Panel {
         let message = if same {
             "Leave blank to use an existing key"
         } else {
-            "Paste API key"
+            ""
         };
         let help = match service {
-            Service::OpenAI => {
-                "Use an OpenAI API key. API usage is billed separately from ChatGPT."
+            Service::OpenAI => Some("API usage is billed separately from ChatGPT."),
+            Service::Gemini => Some("Keys are saved per Gemini model and streaming mode."),
+            Service::Ollama | Service::Studio => None,
+            Service::Custom => {
+                Some("Hosted models require a key. Check the destination before saving.")
             }
-            Service::Gemini => "Each Gemini model uses its own saved key entry.",
-            Service::Ollama | Service::Studio => {
-                "Only needed if you enabled authentication on the local server."
-            }
-            Service::Custom => "Hosted models require a key. Check the destination before saving.",
-            _ => "Your provider may charge for replies.",
+            _ => Some("Replies may use credits."),
         };
         Some(
             column![
@@ -275,7 +277,7 @@ impl Panel {
                     .id("model-key")
                     .secure(true)
                     .on_input(|s| Change(Control::Key(sound::Field(Secret::new(s))))),
-                hint(help),
+                help.map(hint),
             ]
             .spacing(5)
             .into(),
@@ -329,12 +331,8 @@ impl Scratch {
             if local && selected {
                 let id = self.active.plan.revision;
                 let reviewing = c.hosting == Some(id);
-                let mut permission = column![
-                    text("This preset allows local models only.")
-                        .size(14)
-                        .color(look::WARN),
-                ]
-                .spacing(6);
+                let mut permission =
+                    column![text("Local-only preset").size(14).color(look::WARN),].spacing(6);
                 if reviewing {
                     let name = self
                         .active
@@ -352,10 +350,6 @@ impl Scratch {
                             button(text("Presets").size(14)).style(look::ghost)
                                 .on_press(Input::Section(settings::Page::Setup(prompts::Tab::Presets)))
                         ].spacing(8));
-                } else {
-                    permission = permission.push(hint(
-                        "Review access to use this model, or just save it for later.",
-                    ));
                 }
                 content = content.push(container(permission).width(Fill).id("hosting"));
             }

@@ -16,13 +16,33 @@ mod upper;
 type View<'a> = Element<'a, Input, Theme, Renderer>;
 
 impl Scratch {
+    /// Only controls drawn directly on the stage need to adapt to a light
+    /// custom background. Glass surfaces and the chosen ink stay as set.
+    pub(super) fn stage_ink(&self, color: Color) -> Color {
+        #[cfg(feature = "media")]
+        if self.state.media.picture.is_some() {
+            return color;
+        }
+        let background = self.style.background();
+        if color.relative_contrast(background) >= 4.5 {
+            color
+        } else if Color::BLACK.relative_contrast(background) >= 4.5 {
+            Color::BLACK
+        } else {
+            Color::WHITE
+        }
+    }
+
     pub(super) fn scene(&self) -> View<'_> {
         let drawer = self.editing();
         let visible_width = self.chrome.width() - self.drawer_width();
         let here = self.shown();
         let live = here.is_some() && here == self.state.presenting();
         let current = here.is_some() && self.state.active.is_some() && here == self.state.reply;
-        let mut screen = h_stage::Scene::default();
+        let mut screen = h_stage::Scene {
+            background: self.style.background(),
+            ..Default::default()
+        };
         #[cfg(feature = "media")]
         self.state.media.paint(&mut screen);
         if live && !self.state.caption_hidden {
@@ -68,7 +88,7 @@ impl Scratch {
                 } else {
                     0.75 + 0.25 * (self.state.motion * 3.).sin()
                 };
-                let dots = glyph(Icon::More, 31., MUTED.scale_alpha(t));
+                let dots = glyph(Icon::More, 31., self.stage_ink(MUTED).scale_alpha(t));
                 return stack![view, container(dots).center(Fill)].into();
             }
             return view;
@@ -82,9 +102,13 @@ impl Scratch {
             return screen.view();
         }
         let page: View = if current && !live {
-            container(text("Waiting for replay to finish").size(18).color(MUTED))
-                .center(Fill)
-                .into()
+            container(
+                text("Waiting for replay to finish")
+                    .size(18)
+                    .color(self.stage_ink(MUTED)),
+            )
+            .center(Fill)
+            .into()
         } else if let Some(id) = here {
             container(self.settled_page(id))
                 .padding(if drawer {
@@ -105,28 +129,14 @@ impl Scratch {
                 .width(Fill)
                 .height(Fill)
                 .into()
+        } else if self.workspace_page() == Some(Page::Setup(prompts::Tab::Style)) {
+            self.style_sample()
         } else if self.active.card.anchor.is_some() {
-            container(text("No reply yet").size(22).color(MUTED))
+            container(text("No reply yet").size(22).color(self.stage_ink(MUTED)))
                 .center(Fill)
                 .into()
-        } else if drawer {
-            // No setup links behind the drawer.
-            container(
-                column![
-                    glyph(Icon::Wave, 36., ACCENT),
-                    text(look::short(&self.active.title, 32))
-                        .font(STRONG)
-                        .size(22)
-                        .align_x(Horizontal::Center),
-                ]
-                .align_x(Horizontal::Center)
-                .spacing(14),
-            )
-            .center(Fill)
-            .padding(16)
-            .into()
         } else {
-            self.begin()
+            self.empty_stage(drawer)
         };
         let wash = if video {
             Color::BLACK.scale_alpha(0.54)
@@ -143,49 +153,31 @@ impl Scratch {
         .into()
     }
 
-    fn begin(&self) -> View<'_> {
-        let connect = self.active.plan.route.provider == "unconfigured";
-        let scratch = self.profile.is_none();
-        let heading = if connect {
-            "H-next"
-        } else {
-            self.active.title.as_str()
-        };
-        let message = if connect {
-            "Choose a model for this conversation."
-        } else if scratch {
-            "Temporary conversation   ·   Discarded on close"
-        } else {
-            "Send the first message when you’re ready."
-        };
-        let mut body = column![
-            glyph(Icon::Wave, 46., ACCENT),
-            text(look::short(heading, 46))
+    fn empty_stage(&self, drawer: bool) -> View<'_> {
+        // Model selection lives in its normal place below the composer.
+        // The title menu owns conversation navigation, even on first run.
+        let mark = glyph(
+            Icon::Wave,
+            if drawer { 36. } else { 46. },
+            self.stage_ink(ACCENT),
+        );
+        let temporary = self.profile.is_none() && self.active.plan.route.provider != "unconfigured";
+        let body = column![
+            mark,
+            (!drawer).then(|| text("H-next")
                 .font(STRONG)
                 .size(36)
-                .align_x(Horizontal::Center),
-            text(message).size(16).color(MUTED)
+                .color(self.stage_ink(INK))),
+            (!drawer && temporary).then(|| text("Temporary profile   ·   Discarded on close")
+                .size(14)
+                .color(self.stage_ink(MUTED)))
         ]
-        .spacing(13)
+        .spacing(14)
         .align_x(Horizontal::Center);
-        if connect {
-            body = body.push(Space::new().height(4)).push(
-                row![
-                    button("Set up model")
-                        .style(look::primary)
-                        .padding([11, 20])
-                        .on_press(Input::Section(Page::Setup(prompts::Tab::Model))),
-                    button("Conversations")
-                        .padding([11, 20])
-                        .on_press(Input::Section(Page::Files))
-                ]
-                .spacing(12),
-            );
-        }
         container(body)
             .center(Fill)
             .padding(Padding {
-                bottom: 54.,
+                bottom: if drawer { 0. } else { 54. },
                 ..Default::default()
             })
             .into()

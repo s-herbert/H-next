@@ -23,6 +23,7 @@ impl Page {
                 Tab::Tools => ("Tools", Icon::Tool),
                 Tab::Preview => ("Inspect", Icon::View),
                 Tab::TextRules => ("Text rules", Icon::Text),
+                Tab::Style => ("Style", Icon::Palette),
             },
             Self::Voice => ("Voice", Icon::Wave),
             Self::Plugins => ("Plugins", Icon::Plug),
@@ -118,6 +119,9 @@ impl Scratch {
         self.sound.open = false;
         match page {
             Page::Setup(tab) => {
+                if tab == Tab::Style {
+                    self.style.reset_fields();
+                }
                 if !self.active.setup {
                     self.active.prompts.tab = tab;
                     self.handle(Input::Setup)?;
@@ -145,6 +149,7 @@ impl Scratch {
         match self.workspace_page() {
             #[cfg(feature = "media")]
             Some(Player) => (w * 0.43).clamp(544., 648.),
+            Some(Setup(Tab::Style)) => (w * 0.38).clamp(458., 532.),
             Some(Setup(Tab::Stack)) => (w * 0.40).clamp(463., 568.),
             Some(Setup(Tab::Model)) if !self.connections.wide() => (w * 0.41).clamp(474., 576.),
             Some(Setup(Tab::Prompts)) if w < 1040. => 536.,
@@ -155,7 +160,7 @@ impl Scratch {
 
     fn rail(&self, current: Page) -> View<'_> {
         use Page::*;
-        let dense = self.chrome.height() < 680.;
+        let dense = self.chrome.height() < 734.;
         let choose = |page: Page| {
             let (name, icon) = page.label();
             let on =
@@ -174,7 +179,7 @@ impl Scratch {
             .align_x(iced_wgpu::core::alignment::Horizontal::Center)
             .spacing(2);
             button(container(item).center_x(Fill))
-                .padding([if dense { 4 } else { 7 }, 0])
+                .padding([if dense { 3 } else { 7 }, 0])
                 .style(if on { look::selected } else { look::ghost })
                 .on_press(if current == page {
                     Input::ReturnToStage
@@ -195,6 +200,7 @@ impl Scratch {
             choose(Setup(Tab::TextRules)),
             choose(Setup(Tab::Preview)),
             gap(),
+            choose(Setup(Tab::Style)),
             choose(Voice)
         ]
         .spacing(1);
@@ -230,13 +236,14 @@ impl Scratch {
         );
         let title = button(
             row![
-                glyph(Icon::Left, 18., ACCENT),
+                glyph(Icon::Left, 18., self.stage_ink(ACCENT)),
                 (room >= 198.).then(|| text(look::short(
                     &self.active.title,
                     ((room - 82.) / 8.).max(5.) as usize
                 ))
                 .font(STRONG)
                 .size(15)
+                .color(self.stage_ink(INK))
                 .wrapping(iced_wgpu::core::text::Wrapping::None))
             ]
             .spacing(7)
@@ -255,7 +262,7 @@ impl Scratch {
                 ((room - 60.) / 8.).max(5.) as usize,
             ))
             .size(14)
-            .color(MUTED)
+            .color(self.stage_ink(MUTED))
             .wrapping(iced_wgpu::core::text::Wrapping::None);
             scene = scene.push(
                 container(preview)
@@ -289,7 +296,7 @@ impl Scratch {
                 button(text("Stop voice").size(14).center())
                     .width(91)
                     .on_press(Input::Sound(sound::Control::StopVoice)),
-                "Continue this reply with timed captions only",
+                "Captions continue",
                 false,
             ))
         } else if state.active.is_some()
@@ -448,14 +455,10 @@ impl Scratch {
         .spacing(6)
         .align_y(Vertical::Center)
         .width(Fill);
-        let back = look::tooltip(
-            button(glyph(Icon::Close, 19., INK))
-                .padding(8)
-                .style(look::ghost)
-                .on_press(Input::ReturnToStage),
-            "Close drawer",
-            false,
-        );
+        let back = button(glyph(Icon::Close, 19., INK))
+            .padding(8)
+            .style(look::ghost)
+            .on_press(Input::ReturnToStage);
         let transport = self.state.busy()
             || self.state.paused
             || self.state.ongoing

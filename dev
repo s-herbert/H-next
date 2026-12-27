@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+
+cd "$(dirname "$0")"
+mode=Desktop
+if [ "${1:-}" = scratch ]; then
+    mode=Scratch
+    shift
+fi
+
+exec pwsh.exe -NoProfile -File tools/check-native.ps1 -Mode "$mode" "$@"

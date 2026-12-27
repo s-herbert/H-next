@@ -69,6 +69,8 @@ pub struct Pose {
 }
 #[derive(Clone, Debug)]
 pub struct Scene {
+    /// Opaque stage behind replies and captions. Video keeps black bars.
+    pub background: iced_wgpu::core::Color,
     pub pose: Pose,
     pub text: String,
     pub ahead: Option<Ahead>,
@@ -90,6 +92,7 @@ pub struct Scene {
 impl Default for Scene {
     fn default() -> Self {
         Self {
+            background: iced_wgpu::core::Color::BLACK,
             pose: Pose::default(),
             text: String::new(),
             ahead: None,
@@ -140,6 +143,9 @@ impl Scene {
         })
     }
     pub fn view<'a, Message: 'a>(self) -> Element<'a, Message, Theme, Renderer> {
+        // Register and warm the stage fonts on the first view, even when
+        // it's empty. The first incoming cue shouldn't pay the setup cost.
+        crate::fonts::faces();
         Element::new(self)
     }
 }
@@ -215,7 +221,8 @@ fn shape(stamp: &Stamp, cache: &mut cosmic::SwashCache) -> Mask {
             rgba: vec![0; 4],
         };
     }
-    use cosmic::{Attrs, Buffer, Family, Metrics, Shaping, Wrap};
+    use cosmic::{Buffer, Metrics, Wrap};
+    let faces = crate::fonts::faces();
     let mut guard = font_system().write().unwrap_or_else(|e| e.into_inner());
     let fonts = guard.raw();
     // Bound the raster size and share the system's fallback fonts.
@@ -226,8 +233,7 @@ fn shape(stamp: &Stamp, cache: &mut cosmic::SwashCache) -> Mask {
     let max = stamp.width.clamp(8, 3072) as f32;
     let mut line = Buffer::new(fonts, Metrics::new(em, em * 1.5));
     line.set_wrap(fonts, Wrap::None);
-    let attrs = Attrs::new().family(Family::Name("Fira Sans"));
-    line.set_text(fonts, &stamp.text, &attrs, Shaping::Advanced, None);
+    faces.set_caption(&mut line, fonts, &stamp.text);
     let mut advance = line.layout_runs().map(|x| x.line_w).fold(0., f32::max);
     if advance > max {
         em = (em * max / advance).max(8.);
@@ -331,6 +337,9 @@ pub struct Surface {
     cache: cosmic::SwashCache,
     sampler: Sampler,
 }
+// Seven vec4f entries shared with Settings in screen.wgsl.
+type StageUniform = [f32; 7 * 4];
+
 impl primitive::Pipeline for Surface {
     fn new(d: &Device, _: &Queue, format: TextureFormat) -> Self {
         let module = d.create_shader_module(include_wgsl!("screen.wgsl"));
@@ -357,7 +366,7 @@ impl primitive::Pipeline for Surface {
         });
         let uniform = d.create_buffer(&BufferDescriptor {
             label: Some("presentation"),
-            size: 96,
+            size: size_of::<StageUniform>() as u64,
             usage: BufferUsages::COPY_DST | BufferUsages::UNIFORM,
             mapped_at_creation: false,
         });
@@ -529,7 +538,8 @@ impl primitive::Primitive for Scene {
         };
         p.opacity = 1. - exit;
         let orientation = video.map(|v| v.orientation).unwrap_or_default();
-        let values = [
+        let [red, green, blue, _] = self.background.into_linear();
+        let values: StageUniform = [
             width,
             height,
             if self.reduced {
@@ -558,6 +568,10 @@ impl primitive::Primitive for Scene {
             exit,
             p.shift,
             self.duration,
+            red,
+            green,
+            blue,
+            1.,
         ];
         let bytes = values.map(f32::to_le_bytes);
         q.write_buffer(&p.uniform, 0, bytes.as_flattened());
@@ -595,6 +609,30 @@ mod tests {
         );
         stamp.onsets = Some(Arc::from([0, 30000]));
         assert_eq!(clusters(&stamp), [(2, 0), (5, 21845), (6, 43690)]);
+    }
+
+    #[test]
+    fn caption_font_switches_keep_each_graphemes_speech_onset() {
+        let times = [0, 17100, 29500, 44200, 55300];
+        let stamp = Stamp {
+            word: 1,
+            generation: 1,
+            text: "Now A…e\u{301}—z".into(),
+            accent: 4,
+            onsets: Some(Arc::from(times)),
+            width: 400,
+            font: 80,
+        };
+        let mask = shape(&stamp, &mut cosmic::SwashCache::new());
+        let pixels = mask.rgba.as_chunks::<4>().0;
+        for time in times {
+            assert!(
+                pixels.iter().any(|px| px[0] > 100
+                    && px[1] > 0
+                    && u16::from_be_bytes([px[2], px[3]]) == time),
+                "missing onset {time}"
+            );
+        }
     }
 
     #[test]
@@ -652,6 +690,24 @@ mod tests {
         };
         let mut scene = Scene::default();
         let empty = draw(scene.clone());
+        assert!(
+            empty
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| *px == [0, 0, 0, 255])
+        );
+        let plum = Color::from_rgb8(42, 29, 62);
+        let mut colored = scene.clone();
+        colored.background = plum;
+        let background = draw(colored);
+        assert!(
+            background
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == plum.into_rgba8())
+        );
         let mut hint = scene.clone();
         let onsets = Some(Arc::<[u16]>::from([0, 55000]));
         hint.prepare_next(15, "oo", 0, onsets.clone());
@@ -705,6 +761,15 @@ mod tests {
                 .filter(|p| p[1] > 220)
                 .count()
         };
+        let mut colored = scene.clone();
+        colored.background = plum;
+        let shapes = SHAPES.with(|n| n.get());
+        let words = draw(colored.clone());
+        assert_eq!(shapes, SHAPES.with(|n| n.get()));
+        assert_eq!(words[..4], plum.into_rgba8());
+        assert!(white(&words) > 350);
+        colored.past_end = 1.2;
+        assert!(draw(colored) == background);
         assert_eq!(white(&empty), 0);
         assert!(white(&start) > 350);
         scene.progress = 0.8;
@@ -766,6 +831,12 @@ mod tests {
         });
         let video = draw(scene.clone());
         assert!(white(&video) > 80000);
+        let mut colored = scene.clone();
+        colored.background = plum;
+        assert!(
+            video == draw(colored),
+            "stage color tinted video or letterboxing"
+        );
         // A CCW quarter turn puts the blue right edge above the red left edge.
         // Vary only the transform between draws to exercise the upload cache.
         scene.video = Some(Frame {

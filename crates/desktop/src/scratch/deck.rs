@@ -1,7 +1,7 @@
 //! Settled message deck. The live caption scheduler and the playback clock
 //! never depend on these transitions. A cached outgoing paragraph can only
 //! survive an explicit move within one call, for the length of that move.
-use super::{Element, Fill, Id, Input, Renderer, Scratch, Theme};
+use super::{Element, Fill, Id, Input, Renderer, Scratch, Theme, style::Panel as Palette};
 use iced_wgpu::core::{
     Clipboard, Color, Event, Font, Layout, Length, Pixels, Point, Rectangle, Shell, Size,
     Transformation, Widget, alignment, keyboard, layout, mouse,
@@ -12,6 +12,7 @@ use iced_wgpu::core::{
 };
 use std::{ops::Range, sync::Arc, time::Instant};
 mod flow;
+mod paint;
 
 type Paragraph = <Renderer as text::Renderer>::Paragraph;
 
@@ -83,6 +84,13 @@ enum LayoutMode {
     Report,
 }
 impl LayoutMode {
+    fn line_height(self) -> f32 {
+        match self {
+            Self::Reply => 1.5, // H's Troika message layer
+            Self::Report => 1.42,
+        }
+    }
+
     fn alignment(self) -> text::Alignment {
         match self {
             Self::Reply => text::Alignment::Center,
@@ -102,6 +110,7 @@ struct Content<'a> {
 
 struct Deck<'a> {
     page: Content<'a>,
+    ink: Option<&'a Palette>,
     reduced: bool,
     movement: Option<Move>,
     thumb_visible: bool,
@@ -122,11 +131,32 @@ impl Scratch {
                 answer: &self.active.preview,
                 hits: &[],
             },
+            ink: None,
             reduced: self.reduced,
             movement: None,
             thumb_visible: true,
             alternatives: false,
             page_keys: true,
+        })
+    }
+
+    pub(super) fn style_sample(&self) -> Element<'_, Input, Theme, Renderer> {
+        static SAMPLE: std::sync::LazyLock<Arc<str>> =
+            std::sync::LazyLock::new(|| "Aa Bb Cc Dd Ee".into());
+        Element::new(Deck {
+            page: Content {
+                mode: LayoutMode::Reply,
+                call: self.active.call,
+                reply: 0,
+                answer: &SAMPLE,
+                hits: &[],
+            },
+            ink: Some(&self.style),
+            reduced: true,
+            movement: None,
+            thumb_visible: false,
+            alternatives: false,
+            page_keys: false,
         })
     }
 
@@ -144,6 +174,7 @@ impl Scratch {
                     &[]
                 },
             },
+            ink: Some(&self.style),
             reduced: self.reduced,
             movement: card.movement,
             thumb_visible: self.cursor_visible(),
@@ -161,14 +192,16 @@ struct Line {
     glyphs: Paragraph,
     hits: Vec<Rectangle>,
     top: f32,
+    first_row: f32,
     color: Color,
+    tint: paint::Tint,
 }
 impl Line {
     fn new(
         content: &str,
         width: f32,
         size: f32,
-        top: f32,
+        first_row: f32,
         color: Color,
         hits: &[Range<usize>],
         mode: LayoutMode,
@@ -177,8 +210,11 @@ impl Line {
             content,
             bounds: Size::new(width, f32::INFINITY),
             size: Pixels(size),
-            line_height: text::LineHeight::Relative(1.42),
-            font: super::look::FONT,
+            line_height: text::LineHeight::Relative(mode.line_height()),
+            font: match mode {
+                LayoutMode::Reply => h_stage::reply_font(),
+                LayoutMode::Report => super::look::FONT,
+            },
             align_x: mode.alignment(),
             align_y: alignment::Vertical::Top,
             shaping: text::Shaping::Advanced,
@@ -186,9 +222,11 @@ impl Line {
         };
         if hits.is_empty() {
             return Self {
+                tint: Default::default(),
                 glyphs: Paragraph::with_text(base),
                 hits: vec![],
-                top,
+                top: 0.,
+                first_row,
                 color,
             };
         }
@@ -217,9 +255,11 @@ impl Line {
             .flat_map(|i| glyphs.span_bounds(i))
             .collect();
         Self {
+            tint: Default::default(),
             glyphs,
             hits,
-            top,
+            top: 0.,
+            first_row,
             color,
         }
     }
@@ -302,7 +342,7 @@ impl Page {
             false,
         );
     }
-    fn draw(&self, renderer: &mut Renderer, bounds: Rectangle, pose: Pose) {
+    fn draw(&self, renderer: &mut Renderer, bounds: Rectangle, pose: Pose, ink: Option<&Palette>) {
         if pose.alpha <= 0.0 {
             return;
         }
@@ -323,6 +363,10 @@ impl Page {
                     LayoutMode::Report => bounds.x + 4.,
                 };
                 let origin = Point::new(x, top + line.top);
+                if origin.y >= clip.y + clip.height || origin.y + line.glyphs.min_height() <= clip.y
+                {
+                    continue;
+                }
                 for area in &line.hits {
                     r.fill_quad(
                         renderer::Quad {
@@ -332,12 +376,7 @@ impl Page {
                         Color::from_rgba(0.76, 0.56, 0.18, 0.48 * pose.alpha),
                     );
                 }
-                r.fill_paragraph(
-                    &line.glyphs,
-                    origin,
-                    line.color.scale_alpha(pose.alpha),
-                    clip,
-                );
+                line.paint(r, ink, origin, clip, pose.alpha);
             }
         });
     }
@@ -477,10 +516,10 @@ impl Widget<Input, Theme, Renderer> for Deck<'_> {
         r.with_layer(clip, |r| {
             if let Some(exit) = &state.outgoing {
                 let (outgoing, incoming) = exit.motion.poses(exit.progress);
-                exit.page.draw(r, bounds, outgoing);
-                page.draw(r, bounds, incoming);
+                exit.page.draw(r, bounds, outgoing, self.ink);
+                page.draw(r, bounds, incoming, self.ink);
             } else {
-                page.draw(r, bounds, Pose::REST);
+                page.draw(r, bounds, Pose::REST, self.ink);
             }
             if self.thumb_visible && page.max() > 0. {
                 let bar = page.bar(bounds);
@@ -651,6 +690,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replies_keep_dynapuff_when_highlighted_and_reports_keep_the_ui_face() {
+        let line = |mode, hits: &[Range<usize>]| {
+            Line::new("Stay here…", 480., 26., 0., Color::WHITE, hits, mode)
+        };
+        let plain = line(LayoutMode::Reply, &[]);
+        let hit = 5..9;
+        let marked = line(LayoutMode::Reply, std::slice::from_ref(&hit));
+        let report = line(LayoutMode::Report, &[]);
+        assert_eq!(report.glyphs.font(), super::super::look::FONT);
+        assert_eq!(marked.hits.len(), 1);
+        assert_eq!(plain.glyphs.min_bounds(), marked.glyphs.min_bounds());
+        let mut system = iced_wgpu::graphics::text::font_system().write().unwrap();
+        let db = system.raw().db();
+        for reply in [plain, marked] {
+            assert_eq!(reply.glyphs.min_height(), 39.);
+            let run = reply.glyphs.buffer().layout_runs().next().unwrap();
+            assert!(!run.glyphs.is_empty());
+            for glyph in run.glyphs {
+                let face = db.face(glyph.font_id).unwrap();
+                assert_eq!(face.post_script_name, "DynaPuff-Regular");
+                assert_ne!(glyph.glyph_id, 0);
+            }
+        }
+    }
+
+    #[test]
     fn long_history_reports_scroll_to_the_final_line_and_reset_on_change() {
         let bounds = Rectangle::new(Point::new(46., 86.), Size::new(840., 450.));
         let size = bounds.size();
@@ -667,6 +732,7 @@ mod tests {
                 answer: &content,
                 hits: &[],
             },
+            ink: None,
             reduced: true,
             movement: None,
             thumb_visible: true,

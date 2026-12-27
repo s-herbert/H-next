@@ -10,9 +10,11 @@ use std::sync::Arc;
 
 #[cfg(feature = "media")]
 pub mod decode;
+mod fonts;
 mod screen;
 #[cfg(feature = "media")]
 pub mod video;
+pub use fonts::reply_font;
 pub use screen::{Frame, Orientation, Pose, Scene};
 
 #[derive(Clone, Debug)]

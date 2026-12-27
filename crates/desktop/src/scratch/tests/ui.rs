@@ -50,6 +50,7 @@ fn workspace_pages() -> Result<()> {
             ("tools", Page::Setup(Tab::Tools)),
             ("inspect", Page::Setup(Tab::Preview)),
             ("text", Page::Setup(Tab::TextRules)),
+            ("style", Page::Setup(Tab::Style)),
             ("voice", Page::Voice),
             ("plugins", Page::Plugins),
             #[cfg(feature = "media")]
@@ -170,6 +171,108 @@ fn conversation(app: &mut Scratch) -> Result<(Id, Id)> {
     app.active.title = "A quiet moment".into();
     app.active.status.clear();
     Ok((first, last))
+}
+
+#[test]
+#[ignore = "isolated reply colors, native offscreen GPU"]
+fn reply_color_walkthrough() -> Result<()> {
+    use style::Control;
+    let mut screen = Display::new(1280, 820);
+    let mut app = Scratch::new()?;
+    app.handle(Input::Section(Page::Setup(Tab::Style)))?;
+    frame(&mut screen, &mut app, Instant::now(), 1280, "style-empty");
+    assert_eq!(app.shown(), None);
+    app.handle(Input::ReturnToStage)?;
+    conversation(&mut app)?;
+    let words = "Let your shoulders drop. That’s it.\n\n\
+        Take a slow breath in through your nose, just until it feels comfortable. \
+        Let it out as if you’re trying to cool a spoonful of tea.\n\n\
+        Can you hear the rain behind me? Stay with that sound for a little while. \
+        I’ll keep time for us.\n\n\
+        One more breath in. And slowly, all the way out.\n\n\
+        How does that feel?";
+    app.active.card.answer = words.into();
+    app.active.card.projected.take();
+    let now = Instant::now();
+    app.chrome.welcome();
+    let default = frame(&mut screen, &mut app, now, 1280, "long");
+    let count = |pixels: &[u8], predicate: fn(&[u8; 4]) -> bool| {
+        pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| predicate(p))
+            .count()
+    };
+    let pink = |p: &[u8; 4]| p[0] > 239 && p[1] < 185 && p[2] > 193;
+    let sky = |p: &[u8; 4]| p[0] < 144 && p[1] > 185 && p[2] > 238;
+    assert!(count(&default, sky) > 500);
+    assert!(count(&default, pink) > 200);
+    app.handle(Input::Section(Page::Setup(Tab::Style)))?;
+    frame(&mut screen, &mut app, now, 1280, "style-live");
+    click(&mut screen, &mut app, 954., 451.); // plum
+    let preview = frame(&mut screen, &mut app, now, 1280, "style-background");
+    let plum = [42, 29, 62, 255];
+    assert_eq!(preview[..4], plum);
+    app.handle(Input::ReturnToStage)?;
+    let colored = frame(&mut screen, &mut app, now, 1280, "background");
+    assert_eq!(colored[..4], plum);
+    assert!(count(&colored, sky) > 500 && count(&colored, pink) > 200);
+    app.handle(Input::Section(Page::Setup(Tab::Style)))?;
+    screen.paint(&app);
+    click(&mut screen, &mut app, 831., 451.); // black
+    assert_eq!(app.style.background(), iced_wgpu::core::Color::BLACK);
+    app.handle(Input::Style(Control::Balance(0)))?;
+    app.handle(Input::Style(Control::Release))?;
+    app.handle(Input::ReturnToStage)?;
+    let solid = frame(&mut screen, &mut app, now, 1280, "solid");
+    assert!(count(&solid, sky) > count(&default, sky));
+    assert_eq!(count(&solid, pink), 0);
+    app.handle(Input::Section(Page::Setup(Tab::Style)))?;
+    screen.paint(&app);
+    click(&mut screen, &mut app, 1118., 187.); // mint
+    click(&mut screen, &mut app, 1077., 284.); // gold
+    click(&mut screen, &mut app, 989., 363.); // balance
+    assert!(app.style.save.is_none());
+    let custom = frame(&mut screen, &mut app, now, 1280, "style-custom");
+    let mint = |p: &[u8; 4]| p[0] < 133 && p[1] > 227 && p[2] > 201;
+    let gold = |p: &[u8; 4]| p[0] > 245 && p[1] > 208 && p[2] < 160;
+    let on_stage = |test| {
+        custom
+            .as_chunks::<{ 1280 * 4 }>()
+            .0
+            .iter()
+            .map(|row| count(&row[..790 * 4], test))
+            .sum::<usize>()
+    };
+    assert!(on_stage(mint) > 500 && on_stage(gold) > 500);
+    click(&mut screen, &mut app, 1147., 90.); // reset
+    app.handle(Input::ReturnToStage)?;
+    assert_eq!(app.displayed(), words);
+    let reset = screen.frame(&mut app, now, "reset");
+    let body = 1280 * 4 * 110..1280 * 4 * 675;
+    assert!(default[body.clone()] == reset[body]);
+
+    app.handle(Input::Section(Page::Setup(Tab::Style)))?;
+    for (part, value) in [
+        (style::Part::Background, "#FDF4EF"),
+        (style::Part::Base, "#194673"),
+        (style::Part::Accent, "#892254"),
+    ] {
+        app.handle(Input::Style(Control::Set(part, value.into())))?;
+    }
+    app.handle(Input::ReturnToStage)?;
+    let light = frame(&mut screen, &mut app, now, 1280, "background-light");
+    assert_eq!(light[..4], [253, 244, 239, 255]);
+    let title_pixels = light.as_chunks::<{ 1280 * 4 }>().0[15..60]
+        .iter()
+        .map(|row| count(&row[..205 * 4], |p| p[0] < 75 && p[1] < 75 && p[2] < 75))
+        .sum::<usize>();
+    assert!(
+        title_pixels > 100,
+        "navigation vanished on a light background"
+    );
+    Ok(())
 }
 
 fn mint(bytes: &[u8]) -> usize {
@@ -678,7 +781,20 @@ fn first_provider_from_a_blank_conversation() -> Result<()> {
     let call = app.active.call;
     assert_eq!(original.route.provider, "unconfigured");
     frame(&mut screen, &mut app, Instant::now(), 820, "first");
+    // The blank center is presentation only. The normal model selector
+    // stays reachable below the composer even after the idle timeout.
     click(&mut screen, &mut app, 345., 337.);
+    assert!(!app.editing());
+    let later = Instant::now() + Duration::from_secs(6);
+    let idle = screen.frame(&mut app, later, "first-idle");
+    assert_eq!(app.chrome.bottom(), 0.);
+    screen.input(&mut app, pointer(104., 531.));
+    let hover = frame(&mut screen, &mut app, later, 820, "first-hover");
+    // Hover may light up the selector, but must leave the entire
+    // composer untouched, including the first words and the paperclip.
+    let composer = 4 * 820 * 450..4 * 820 * 508;
+    assert!(idle[composer.clone()] == hover[composer]);
+    click(&mut screen, &mut app, 104., 531.);
     assert_eq!(app.workspace_page(), Some(Page::Setup(Tab::Model)));
     app.handle(Input::ReturnToStage)?;
     app.handle(Input::Compose("I’m here.".into()))?;

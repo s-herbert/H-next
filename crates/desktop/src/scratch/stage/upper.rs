@@ -6,7 +6,7 @@ use look::{RED, tooltip};
 
 fn action<'a>(id: Icon, tip: impl Into<std::borrow::Cow<'a, str>>, input: Input) -> View<'a> {
     let color = match id {
-        Icon::Mute | Icon::Delete => RED,
+        Icon::Delete => RED,
         Icon::View => ACCENT,
         _ => INK,
     };
@@ -20,31 +20,23 @@ fn action<'a>(id: Icon, tip: impl Into<std::borrow::Cow<'a, str>>, input: Input)
     )
 }
 
-fn chip(id: Icon, label: &'static str, tip: &'static str, input: Input) -> View<'static> {
-    tooltip(
-        button(
-            row![glyph(id, 16., ACCENT), text(label).font(STRONG).size(14)]
-                .spacing(7)
-                .align_y(Vertical::Center),
-        )
-        .style(look::selected)
-        .padding([8, 11])
-        .on_press(input),
-        tip,
-        false,
+fn chip(id: Icon, label: &'static str, input: Input) -> View<'static> {
+    button(
+        row![glyph(id, 16., ACCENT), text(label).font(STRONG).size(14)]
+            .spacing(7)
+            .align_y(Vertical::Center),
     )
+    .style(look::selected)
+    .padding([8, 11])
+    .on_press(input)
+    .into()
 }
 
 impl Scratch {
     fn playback_button(&self, id: Id) -> View<'_> {
         let queued = self.state.waiting.contains(&id) && self.state.replay != Some(id);
         if queued {
-            return chip(
-                Icon::Close,
-                "Dequeue",
-                "Remove this reply from the playback queue",
-                Input::Replay,
-            );
+            return chip(Icon::Close, "Dequeue", Input::Replay);
         }
         let cached = self.active.card.cached;
         let voice = self.state.voice_enabled;
@@ -57,20 +49,17 @@ impl Scratch {
             (_, true) => "Listen",
             _ => "Captions",
         };
-        let (play, tip) = if cached && voice {
-            (
-                Input::CachedReplay(id),
-                "Listen to saved audio without repeating actions",
-            )
-        } else if voice {
-            (
-                Input::Replay,
-                "Listen with ElevenLabs   ·   May use credits",
-            )
+        let play = if cached && voice {
+            Input::CachedReplay(id)
         } else {
-            (Input::Replay, "Play captions without repeating actions")
+            Input::Replay
         };
-        let primary = chip(Icon::Play, label, tip, play);
+        let primary = chip(Icon::Play, label, play);
+        let primary = if voice && !cached {
+            tooltip(primary, "ElevenLabs · May use credits", false)
+        } else {
+            primary
+        };
         if cached && !voice {
             row![
                 primary,
@@ -144,7 +133,7 @@ impl Scratch {
         if !playing && !s.paused && !s.ongoing && !s.dialogue_held && signal.is_none() {
             return None;
         }
-        let mut strip = row![tooltip(
+        let mut strip = row![
             button(
                 row![
                     glyph(if s.paused { Icon::Play } else { Icon::Pause }, 17., ACCENT),
@@ -156,36 +145,26 @@ impl Scratch {
                 .spacing(7)
             )
             .style(look::selected)
-            .on_press(Input::Pause),
-            if s.paused {
-                "Resume everything"
-            } else {
-                "Pause speech, captions, actions and media"
-            },
-            false
-        )]
+            .on_press(Input::Pause)
+        ]
         .spacing(4)
         .align_y(Vertical::Center);
         if s.dialogue_held {
-            strip = strip.push(chip(
-                Icon::Play,
-                "Resume reply",
-                "Resume the reply without changing media",
-                Input::HoldDialogue,
-            ));
+            strip = strip.push(chip(Icon::Play, "Resume reply", Input::HoldDialogue));
         }
         if playing {
             strip = strip
-                .push(action(
-                    if s.muted { Icon::Mute } else { Icon::Volume },
-                    if s.muted {
-                        "Unmute speech"
-                    } else {
-                        "Mute speech"
-                    },
-                    Input::Sound(Mute),
-                ))
-                .push(tooltip(
+                .push(
+                    button(glyph(
+                        if s.muted { Icon::Mute } else { Icon::Volume },
+                        18.,
+                        if s.muted { RED } else { INK },
+                    ))
+                    .padding(9)
+                    .style(look::ghost)
+                    .on_press(Input::Sound(Mute)),
+                )
+                .push(
                     button(glyph(
                         Icon::Captions,
                         18.,
@@ -194,13 +173,7 @@ impl Scratch {
                     .padding(9)
                     .style(look::ghost)
                     .on_press(Input::Sound(Subtitles)),
-                    if s.caption_hidden {
-                        "Show captions"
-                    } else {
-                        "Hide captions"
-                    },
-                    false,
-                ));
+                );
         }
         if s.active.is_some() {
             strip = strip.push(tooltip(
@@ -214,7 +187,7 @@ impl Scratch {
                 )
                 .style(look::danger)
                 .on_press(Input::Stop),
-                "End this turn and cancel pending actions   ·   Esc",
+                "Cancels pending actions   ·   Esc",
                 false,
             ));
         }
@@ -248,25 +221,20 @@ impl Scratch {
             .id("call-search")
             .on_input(Input::Query)
             .on_submit_maybe(ready.then_some(Input::Find(1)));
+        let step = |icon, direction| {
+            button(glyph(icon, 17., if ready { INK } else { MUTED }))
+                .padding(8)
+                .style(look::ghost)
+                .on_press_maybe(ready.then_some(Input::Find(direction)))
+        };
         let body = row![
             search,
-            tooltip(
-                button(glyph(Icon::Up, 17., if ready { INK } else { MUTED }))
-                    .padding(8)
-                    .style(look::ghost)
-                    .on_press_maybe(ready.then_some(Input::Find(-1))),
-                "Previous match",
-                false
-            ),
-            tooltip(
-                button(glyph(Icon::Down, 17., if ready { INK } else { MUTED }))
-                    .padding(8)
-                    .style(look::ghost)
-                    .on_press_maybe(ready.then_some(Input::Find(1))),
-                "Next match",
-                false
-            ),
-            action(Icon::Close, "Close search", Input::Search)
+            step(Icon::Up, -1),
+            step(Icon::Down, 1),
+            button(glyph(Icon::Close, 18., INK))
+                .padding(9)
+                .style(look::ghost)
+                .on_press(Input::Search)
         ]
         .spacing(4)
         .align_y(Vertical::Center);
@@ -292,25 +260,22 @@ impl Scratch {
     pub(super) fn upper(&self) -> View<'_> {
         let compact = self.compact();
         let title = look::short(&self.active.title, if compact { 18 } else { 30 });
-        let menu = tooltip(
-            button(
-                row![
-                    glyph(Icon::Menu, 19., ACCENT),
-                    text(title)
-                        .size(15)
-                        .font(STRONG)
-                        .wrapping(iced_wgpu::core::text::Wrapping::None)
-                ]
-                .spacing(11)
-                .align_y(Vertical::Center),
-            )
-            .padding([10, 9])
-            .clip(true)
-            .style(look::ghost)
-            .on_press(Input::Section(Page::Files)),
-            "Conversations   ·   Esc",
-            false,
-        );
+        let menu = button(
+            row![
+                glyph(Icon::Menu, 19., self.stage_ink(ACCENT)),
+                text(title)
+                    .color(self.stage_ink(INK))
+                    .size(15)
+                    .font(STRONG)
+                    .wrapping(iced_wgpu::core::text::Wrapping::None)
+            ]
+            .spacing(11)
+            .align_y(Vertical::Center),
+        )
+        .padding([10, 9])
+        .clip(true)
+        .style(look::ghost)
+        .on_press(Input::Section(Page::Files));
         let mut tools = row![].align_y(Vertical::Center).spacing(3);
         if self.shown().is_some()
             && (self.shown() == self.state.presenting()
@@ -334,14 +299,10 @@ impl Scratch {
         }
         tools = tools.push(action(
             Icon::Prompt,
-            "Prompts and presets",
+            "Prompts",
             Input::Section(Page::Setup(prompts::Tab::Stack)),
         ));
-        tools = tools.push(action(
-            Icon::Tune,
-            "Settings   ·   Ctrl + K to search",
-            Input::Setup,
-        ));
+        tools = tools.push(action(Icon::Tune, "Settings", Input::Setup));
         let tools = opaque(container(tools).padding(3).style(look::glass));
         let reply = self.reply_actions();
         let playback = self.transport();

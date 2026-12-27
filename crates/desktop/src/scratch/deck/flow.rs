@@ -37,6 +37,7 @@ fn split_at(text: &str) -> usize {
 
 struct Block {
     bytes: Range<usize>,
+    first_row: f32,
     height: f32,
     line: Option<Line>,
 }
@@ -74,12 +75,15 @@ impl Block {
             text,
             body.width,
             body.font,
-            0.,
+            self.first_row,
             Color::from_rgb(0.92, 0.96, 0.98),
             &hits,
             body.mode,
         );
-        self.height = line.glyphs.min_height().max(body.font * 1.42);
+        self.height = line
+            .glyphs
+            .min_height()
+            .max(body.font * body.mode.line_height());
         self.line = Some(line);
     }
 }
@@ -123,9 +127,12 @@ impl Flow {
             let text = &answer[start..end];
             let returns = text.bytes().filter(|&b| b == b'\n').count();
             let wraps = (text.len() as f32 * self.font * 0.5 / width).ceil();
-            let height = wraps.max(1. + returns as f32) * self.font * 1.42;
+            let height = wraps.max(1. + returns as f32) * self.font * mode.line_height();
             self.blocks.push(Block {
                 bytes: start..end,
+                // Use a stable origin for ink. Discovering a different
+                // height above the scroll anchor must not recolor it.
+                first_row: self.height / (self.font * mode.line_height()),
                 height,
                 line: None,
             });

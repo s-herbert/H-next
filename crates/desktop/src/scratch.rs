@@ -35,6 +35,7 @@ mod review;
 pub(crate) mod settings;
 mod sound;
 mod stage;
+mod style;
 #[cfg(test)]
 mod tests;
 mod workspace;
@@ -62,6 +63,7 @@ pub enum Input {
     PanelScroll,
     ToggleHidden(Id),
     DeleteReply(Id),
+    Style(style::Control),
     CaptionSize(i32),
     Gesture(placement::Gesture),
     Motion(bool),
@@ -182,6 +184,7 @@ pub struct Scratch {
     prose: prose::Panel,
     plugins: plugins::Panel,
     sound: sound::Panel,
+    style: style::Panel,
     db: Host,
     active: CallView,
     parked: std::collections::BTreeMap<Id, profile::Parked>,
@@ -625,9 +628,7 @@ impl Scratch {
             // Choosing a first destination must not send an existing draft
             // or attachment. Sending again is a separate user action.
             self.open_page(settings::Page::Setup(prompts::Tab::Model))?;
-            return Err(Error::Invalid(
-                "Choose a model, then send when you’re ready.",
-            ));
+            return Err(Error::Invalid("No model selected"));
         }
         let files = if ticket.is_none() && matches!(source, Source::Selected) {
             self.active.files.clone()
@@ -689,6 +690,14 @@ impl Scratch {
     }
     pub fn tick(&mut self) {
         self.backups.poll();
+        if self
+            .style
+            .save
+            .is_some_and(|t| t <= std::time::Instant::now())
+            && let Err(e) = self.save_style()
+        {
+            self.active.status = e.to_string();
+        }
         if let Err(e) = self.poll() {
             self.active.status = e.to_string();
         }
@@ -1030,6 +1039,7 @@ impl Scratch {
             }
             Quick(op) => self.quick(op)?,
             Gesture(g) => self.placement.handle(g, self.state.motion, self.reduced),
+            Style(change) => self.change_style(change)?,
             CaptionSize(s) => {
                 self.size = s;
                 self.persist_ui()?;

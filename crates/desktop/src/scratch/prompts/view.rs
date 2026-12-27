@@ -67,6 +67,7 @@ impl Scratch {
         let body = match tab {
             Tab::Model => return self.models(),
             Tab::TextRules => return self.prose_view(),
+            Tab::Style => return self.style_view(),
             Tab::Tools => self.tools_view(),
             Tab::Stack => return self.prompt_stack(),
             Tab::Prompts => self.editor_view(),
@@ -189,12 +190,9 @@ impl Scratch {
         .wrap();
         let mut body = column![].height(Fill).spacing(12);
         if v.preview.is_empty() {
-            body = body.push(section(column![
-                heading("Preview the prompt"),
-                hint("Preview uses the draft preset, selected model and saved conversation variables. Nothing is sent."),
-                actions,
-                hint("Preview a retry from the displayed pair, compare the draft with the applied revision or check variable references throughout this preset.")
-            ].spacing(12)));
+            body = body.push(actions).push(hint(
+                "Local preview · Draft preset, selected model and saved variables",
+            ));
         } else {
             body = body.push(actions).push(self.report_page());
         }
