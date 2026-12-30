@@ -206,7 +206,9 @@ impl Scratch {
         .spacing(1);
         #[cfg(feature = "media")]
         {
-            pages = pages.push(choose(Player));
+            if self.state.media.enabled.players() {
+                pages = pages.push(choose(Player));
+            }
         }
         pages = pages.push(choose(Plugins));
         let find = look::tooltip(

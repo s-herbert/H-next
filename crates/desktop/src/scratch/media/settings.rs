@@ -15,6 +15,9 @@ impl Scratch {
         let p = &self.media;
         let mut tabs = row![].spacing(6);
         for (slot, name) in LABELS.iter().enumerate() {
+            if !self.state.media.enabled.slot(slot) {
+                continue;
+            }
             let item = &self.state.media.decks[slot];
             let selected = slot == p.slot;
             let (symbol, color) = if item.running && !self.state.paused {

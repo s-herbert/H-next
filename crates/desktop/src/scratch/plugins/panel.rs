@@ -40,6 +40,10 @@ impl Scratch {
         let live = &self.state.plugin;
         let owner = live.activation;
         let mut body = column![].spacing(14);
+        #[cfg(feature = "media")]
+        {
+            body = body.push(self.official_view());
+        }
         if let Some(problem) = live.problem {
             body = body.push(section(
                 column![

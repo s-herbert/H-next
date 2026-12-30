@@ -134,6 +134,22 @@ fn read(path: PathBuf, replace: bool) -> Result<Ready> {
     Ok(Ready::Playlist(list))
 }
 impl Panel {
+    pub(super) fn reconfigure(&mut self, enabled: crate::player::Enabled) {
+        if !enabled.slot(self.slot) {
+            self.pending = None;
+            self.list = None;
+            self.slot = if enabled.video { VIDEO } else { LISTENING };
+        }
+        self.scrubbing = None;
+        if !enabled.audio {
+            self.close_playlist();
+        }
+        if !enabled.video {
+            self.cinema = false;
+            self.attached = None;
+            self.submitted = None;
+        }
+    }
     fn close_playlist(&mut self) {
         self.playlist = false;
         self.hovering = false;
@@ -224,6 +240,12 @@ impl Scratch {
         let p = &mut self.media;
         match c {
             Panel => {
+                let enabled = self.state.media.enabled;
+                if !enabled.slot(p.slot) {
+                    p.slot = (0..DECKS)
+                        .find(|&i| enabled.slot(i))
+                        .ok_or(Error::Invalid("Enable a player in Plugins"))?;
+                }
                 p.open = !p.open;
                 p.close_playlist();
                 p.scrubbing = None;
@@ -237,7 +259,7 @@ impl Scratch {
                 self.open_page(super::settings::Page::Player)?;
                 self.media_control(Tab(slot))?;
             }
-            Tab(slot) if slot < LABELS.len() && !p.working() => {
+            Tab(slot) if self.state.media.enabled.slot(slot) && !p.working() => {
                 p.slot = slot;
                 p.scrubbing = None;
             }
@@ -253,6 +275,9 @@ impl Scratch {
                     } else {
                         LISTENING
                     };
+                }
+                if !self.state.media.enabled.slot(p.slot) {
+                    return Err(Error::Invalid("Enable this player in Plugins"));
                 }
                 if playlist(&path) {
                     p.open = true;

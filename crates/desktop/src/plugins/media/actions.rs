@@ -10,33 +10,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const TRANSPORT: u64 = 2;
-pub const INSPECT: u64 = 3;
-const FRAME: &str = "inspect_video_frame";
+pub(super) const FRAME: &str = "inspect_video_frame";
 
-fn controls(video: bool) -> Entry {
-    let mut fields=std::collections::BTreeMap::from([
+pub(super) fn controls(member: Member, id: u64) -> Entry {
+    let video = member == Member::Video;
+    let fields=std::collections::BTreeMap::from([
         ("command".into(),Field{description:"Skip changes the current playlist item. Loop repeats the current item. Stop resets its position.".into(),required:true,
             kind:Type::Choice(["play","pause","stop","loop","unloop","volume","mute","unmute","skip_fwd","skip_back"].map(String::from).into())}),
         ("value".into(),Field{description:"Percentage, required only for volume.".into(),required:false,kind:Type::Number{min:0.,max:100.}})
     ]);
-    if !video {
-        fields.insert(
-            "track".into(),
-            Field {
-                description: "The listening player or one of two ambient tracks.".into(),
-                required: true,
-                kind: Type::Choice(
-                    ["listening", "ambient_1", "ambient_2"]
-                        .map(String::from)
-                        .into(),
-                ),
-            },
-        );
-    }
     Entry {
-        package: "core".into(),
-        activation: TRANSPORT,
+        package: member.id().into(),
+        activation: id,
         spec: Tool {
             name: if video {
                 "video_controls"
@@ -56,15 +41,10 @@ fn controls(video: bool) -> Entry {
         },
     }
 }
-pub fn entries() -> [Entry; 3] {
-    [controls(true),controls(false),Entry{package:"core".into(),activation:INSPECT,spec:Tool{
-        name:FRAME.into(),description:"Pause the current video and request one source frame. Wait for the image before describing it.".into(),
-        fields:Default::default(),any_of:vec![],replayable:false,
-    }}]
-}
-
 #[derive(Clone, Default)]
 pub struct Guard {
+    players: [Option<u64>; DECKS],
+    catalog_revision: u64,
     epochs: [u64; DECKS],
     grant: Option<u64>,
 }
@@ -88,7 +68,7 @@ impl Displayed {
         });
     }
 }
-struct Grant {
+pub(super) struct Grant {
     id: u64,
     route: Route,
     epoch: u64,
@@ -124,10 +104,13 @@ pub struct Receipt {
 pub(super) struct Actions {
     pub displayed: Displayed,
     serial: u64,
-    grant: Option<Grant>,
+    pub(super) grant: Option<Grant>,
     pending: Vec<Pending>,
 }
 impl Actions {
+    pub fn retire(&mut self, ids: &[u64]) {
+        self.pending.retain(|p| !ids.contains(&p.action.activation));
+    }
     pub fn has_pending(&self) -> bool {
         !self.pending.is_empty()
     }
@@ -186,14 +169,33 @@ impl Player {
     }
     pub fn guard(&self, mut offer: Offer, route: &Route) -> Offer {
         offer.media = Guard {
+            catalog_revision: self.library.revision(),
+            players: std::array::from_fn(|i| self.owner(Member::deck(i))),
             epochs: std::array::from_fn(|i| self.decks[i].epoch),
             grant: self.granted(route),
         };
         self.restrict(offer, route)
     }
     pub fn restrict(&self, mut offer: Offer, route: &Route) -> Offer {
+        offer.tools.retain(|_, entry| {
+            if entry.package != Member::Library.id() {
+                return true;
+            }
+            if offer.media.catalog_revision != self.library.revision() {
+                return false;
+            }
+            let slot = match entry.spec.name.as_str() {
+                "play_audio" => 1,
+                "play_video" => 0,
+                _ => return true,
+            };
+            self.owner(Member::deck(slot))
+                .is_some_and(|id| Some(id) == offer.media.players[slot])
+        });
         if offer.media.grant.is_none() || offer.media.grant != self.granted(route) {
-            offer.tools.retain(|_, t| t.activation != INSPECT);
+            offer
+                .tools
+                .retain(|_, t| t.spec.name != FRAME || t.package != Member::Video.id());
             offer.media.grant = None;
         }
         offer
@@ -231,6 +233,25 @@ impl Player {
             self.actions.grant = None
         }
     }
+    pub fn play_item(
+        &mut self,
+        call: Id,
+        slot: usize,
+        id: u32,
+        output: &Output,
+        now: u64,
+    ) -> Result<()> {
+        if !self.enabled().library || !self.enabled().slot(slot) {
+            return Err(Error::Invalid("Media plugin disabled"));
+        }
+        let path = self.library.resolve(id, slot == 0)?;
+        let len = self.decks[slot].list.items.len();
+        self.change(call, slot, Command::Load(vec![path], false), output, now)?;
+        if len > 0 {
+            self.change(call, slot, Command::Choose(len), output, now)?;
+        }
+        Ok(())
+    }
     pub fn apply(
         &mut self,
         guard: &mut Guard,
@@ -246,24 +267,44 @@ impl Player {
         if self.actions.pending.len() >= 8 {
             return Err(Error::Invalid("Media controls busy"));
         }
+        if !self.owns(task.activation) {
+            return Err(Error::Invalid("Media plugin unavailable"));
+        }
+        let library = Some(task.activation) == self.owner(Member::Library);
+        if library && guard.catalog_revision != self.library.revision() {
+            return Err(Error::Invalid("Library changed during this turn"));
+        }
+        if library && !matches!(name, "play_audio" | "play_video") {
+            return self.library.query(name, args).map(Some);
+        }
         let slot = match name {
-            FRAME | "video_controls" => 0,
-            "audio_controls" => match args["track"].as_str() {
-                Some("listening") => 1,
-                Some("ambient_1") => 2,
-                Some("ambient_2") => 3,
-                _ => return Err(Error::Invalid("Unknown track")),
-            },
+            FRAME | "video_controls" | "play_video" => 0,
+            "audio_controls" | "play_audio" => audio::slot(args)?,
             _ => return Err(Error::Invalid("Unknown player command")),
         };
+        let owner = self.owner(Member::deck(slot));
+        if owner.is_none()
+            || owner != guard.players[slot]
+            || (!library && Some(task.activation) != owner)
+        {
+            return Err(Error::Invalid("Player activation changed"));
+        }
         let d = &self.decks[slot];
         if d.epoch != guard.epochs[slot] {
             return Err(Error::Invalid("Source changed during this turn"));
         }
-        if d.list.current().is_none() {
+        if !library && d.list.current().is_none() {
             return Err(Error::Invalid("No local file open in this player"));
         }
-        let wait = if task.activation == INSPECT && name == FRAME {
+        let wait = if library {
+            let id = args["id"]
+                .as_u64()
+                .and_then(|i| u32::try_from(i).ok())
+                .ok_or(Error::Invalid("Missing catalog ID"))?;
+            self.play_item(call, slot, id, output, now)?;
+            guard.epochs[slot] = self.decks[slot].epoch;
+            Wait::Start
+        } else if Some(task.activation) == self.owner(Member::Video) && name == FRAME {
             let grant = self
                 .actions
                 .grant

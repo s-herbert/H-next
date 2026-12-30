@@ -185,7 +185,7 @@ pub(crate) struct Engine {
     voice: Voice,
     motion: h_call::media::Deck,
     #[cfg(feature = "media")]
-    player: crate::player::Player,
+    pub(crate) player: crate::player::Player,
     queue: InputQueue,
     returned: Option<DraftInput>,
     stop_turn: Arc<AtomicU64>,
@@ -224,13 +224,14 @@ impl Engine {
         let mut engine = Self {
             blocked: db.preference("blocked_tools")?.unwrap_or_default(),
             plugins,
+            #[cfg(feature = "media")]
+            player: crate::player::Player::installed(&mut db)?,
             db,
             window: None,
             output: Output::new(controls, origin),
             keys: Keys::new(vault),
             voice: Voice::default(),
-            #[cfg(feature = "media")]
-            player: Default::default(),
+
             motion: {
                 let mut d = h_call::media::Deck::default();
                 d.play(0);
@@ -319,6 +320,31 @@ impl Engine {
         #[cfg(feature = "media")]
         self.player.open(&self.db, call)?;
         self.sync();
+        Ok(())
+    }
+    #[cfg(feature = "media")]
+    pub fn play_catalog(&mut self, call: Id, slot: usize, id: u32) -> Result<()> {
+        let now = self.now();
+        self.player.play_item(call, slot, id, &self.output, now)?;
+        self.tick_player(now);
+        self.sync();
+        Ok(())
+    }
+    #[cfg(feature = "media")]
+    pub fn configure_media(&mut self, next: crate::player::Enabled) -> Result<()> {
+        let retired = self
+            .player
+            .configure(&mut self.db, &self.output.controls, next)?;
+        self.sync();
+        for id in retired {
+            if let Some(live) = &mut self.live {
+                if !next.video {
+                    live.frame = None
+                }
+                live.offer.tools.retain(|_, t| t.activation != id);
+            }
+            self.playback.revoke(&mut self.db, id)?;
+        }
         Ok(())
     }
     #[cfg(feature = "media")]
@@ -414,6 +440,8 @@ impl Engine {
                 .filter(|k| k.as_str() != "user")
                 .map(|k| (k.clone(), 0)),
         );
+        #[cfg(feature = "media")]
+        self.player.sample_owners(&mut o);
         self.plugins
             .context(&self.output.controls, self.snapshot.paused, &mut o);
         o
@@ -423,9 +451,13 @@ impl Engine {
         #[cfg(feature = "media")]
         let offer = self.player.restrict(offer, a.route());
         let mut offer = offer;
-        offer
-            .tools
-            .retain(|_, t| t.package == "core" || self.plugins.current() == Some(t.activation));
+        offer.tools.retain(|_, t| {
+            #[cfg(feature = "media")]
+            if self.player.owns(t.activation) {
+                return true;
+            }
+            t.package == "core" || self.plugins.current() == Some(t.activation)
+        });
         match refreshed.and_then(|_| Providers::prepare(&a, &offer, &access)) {
             Ok(w) => self.open(call, a, offer, access, w),
             Err(e) => {
@@ -760,7 +792,7 @@ impl Engine {
             tools.push(tools::sidequest())
         }
         #[cfg(feature = "media")]
-        tools.extend(crate::player::entries());
+        tools.extend(self.player.entries());
         tools.extend(self.plugins.entries());
         Ok(tools)
     }
@@ -1458,7 +1490,7 @@ impl Engine {
                         Ok(format!("Voice effect {}", preset.key()))
                     }
                     #[cfg(feature = "media")]
-                    crate::player::TRANSPORT | crate::player::INSPECT => {
+                    id if self.player.owns(id) => {
                         match self.player.apply(
                             &mut current.offer.media,
                             action,

@@ -8,10 +8,14 @@ use crate::{
 use serde_json::Value;
 use std::{collections::BTreeMap, path::PathBuf, sync::mpsc};
 
+#[cfg(feature = "media")]
+mod official;
 mod panel;
 
 #[derive(Clone, Debug)]
 pub enum Control {
+    #[cfg(feature = "media")]
+    Media(official::Action),
     Open,
     Close,
     Choose,
@@ -34,6 +38,8 @@ pub enum Control {
 }
 
 enum Ready {
+    #[cfg(feature = "media")]
+    Catalog(u64, crate::player::library::Scan),
     Read(Box<Review>),
     Installed(Box<Package>),
     Removed,
@@ -41,6 +47,8 @@ enum Ready {
 
 #[derive(Default)]
 pub(super) struct Panel {
+    #[cfg(feature = "media")]
+    official: official::Panel,
     pub open: bool,
     list: Vec<Package>,
     fields: BTreeMap<(String, String), String>,
@@ -99,6 +107,8 @@ impl Scratch {
             };
             Ok((h.plugins.installed(), repeats))
         })?;
+        #[cfg(feature = "media")]
+        self.refresh_library()?;
         self.plugins.list = list;
         self.plugins.repeats = repeats;
         self.plugins.target = target;
@@ -115,6 +125,8 @@ impl Scratch {
             };
             self.plugins.work = None;
             match result {
+                #[cfg(feature = "media")]
+                Ok(Ready::Catalog(owner, scan)) => self.update_catalog(owner, Some(scan))?,
                 Ok(Ready::Read(review)) => self.plugins.review = Some(*review),
                 Ok(Ready::Installed(package)) => {
                     let result = self.db.run(move |h| {
@@ -161,6 +173,8 @@ impl Scratch {
     fn change_plugin(&mut self, c: Control) -> Result<()> {
         use Control::*;
         match c {
+            #[cfg(feature = "media")]
+            Media(action) => self.official(action)?,
             Open => {
                 self.cancel_mic();
                 self.plugins.open = true;

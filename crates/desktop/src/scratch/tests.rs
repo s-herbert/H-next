@@ -2828,3 +2828,94 @@ fn queue_keeps_raw_templates_and_observes_only_its_destination_on_admission() ->
     assert_eq!(app.active.card.user, "In automatic {{user}} / false");
     Ok(())
 }
+
+#[cfg(feature = "media")]
+#[test]
+fn model_browses_searches_plays_then_pauses_a_catalog_video() -> Result<()> {
+    use connections::{Control, Field};
+    use serde_json::json;
+    use std::{io::Write, net::TcpListener};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("private-source");
+    std::fs::create_dir_all(root.join("Sky"))?;
+    let mut bytes = b"YUV4MPEG2 W32 H18 F1:1 Ip A1:1 C420jpeg\n".to_vec();
+    for _ in 0..16 {
+        bytes.extend(b"FRAME\n");
+        bytes.extend([90u8; 32 * 18 * 3 / 2]);
+    }
+    std::fs::write(root.join("Sky").join("Stars.y4m"), bytes)?;
+    let socket = TcpListener::bind(("127.0.0.1", 0))?;
+    let url = format!("http://{}/responses", socket.local_addr()?);
+    let mut app = Scratch::new()?;
+    let scan = crate::player::library::scan(root)?;
+    app.db.run(move |h| {
+        h.configure_media(
+            h.player
+                .enabled()
+                .with(crate::player::Member::Library, true),
+        )?;
+        h.player.library.replace(&mut h.db, Some(scan))
+    })?;
+    for c in [
+        Control::Set(Field::Provider, "private".into()),
+        Control::Set(Field::Model, "local".into()),
+        Control::Set(Field::Destination, url),
+        Control::Save,
+        Control::Apply(0),
+    ] {
+        app.connection(c)?;
+    }
+    for key in [
+        "official.library/browse_collection",
+        "official.library/search_collection",
+        "official.library/play_video",
+        "core/video_controls",
+    ] {
+        app.handle(Input::Prompt(prompts::Control::Allow(key.into(), true)))?;
+    }
+    app.handle(Input::Save)?;
+    let handle = std::thread::spawn(move || -> std::io::Result<()> {
+        for (i, (name, args, expected)) in [
+            ("browse_collection", json!({}), ""),
+            ("search_collection", json!({"query":"star"}), "Folder /Sky"),
+            ("play_video", json!({"id":1}), "Stars.y4m"),
+            (
+                "video_controls",
+                json!({"command":"pause"}),
+                "Playback started",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut c = fixture_connection(&socket);
+            c.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let body = http_request(&mut c)?;
+            let wire = body["messages"].to_string();
+            assert!(wire.contains(expected), "{wire}");
+            assert!(!wire.contains("private-source"));
+            assert!(body["tools"].to_string().contains(name));
+            assert!(!body["tools"].to_string().contains("play_audio"));
+            let payload=json!({"model":"local","choices":[{"message":{"tool_calls":[{"type":"function","id":format!("step{i}"),"function":{"name":name,"arguments":args.to_string()}}]},"finish_reason":"tool_calls"}]}).to_string();
+            write!(
+                c,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            )?;
+        }
+        Ok(())
+    });
+    app.handle(Input::Compose("Find stars and pause the video.".into()))?;
+    app.handle(Input::Send)?;
+    drain(&mut app);
+    assert_eq!(
+        app.state.media.decks[0].labels.first().map(String::as_str),
+        Some("Stars.y4m"),
+        "{}",
+        app.active.status
+    );
+    assert!(!app.state.media.decks[0].running);
+    handle.join().unwrap()?;
+    Ok(())
+}

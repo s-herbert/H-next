@@ -1,5 +1,9 @@
 //! One explicit stereo lease. The first real consumer does not yet need a
 //! general resource graph or a durable backend session.
+#[cfg(feature = "media")]
+pub(crate) mod media;
+#[cfg(feature = "media")]
+mod official;
 mod package;
 mod worker;
 use crate::{

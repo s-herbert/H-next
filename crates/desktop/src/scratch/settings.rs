@@ -188,7 +188,7 @@ const TOPICS: &[Topic] = &[
         Plugins,
         "packages",
         "Plugins   /   Installed packages",
-        "binaurals install enable reload disable remove permissions stereo signal beats",
+        "media library index collection binaurals install enable reload disable remove permissions stereo signal beats",
     ),
     topic(
         Plugins,
@@ -232,6 +232,10 @@ impl Default for Search {
     }
 }
 impl Search {
+    #[cfg(feature = "media")]
+    fn hide_player(&mut self) {
+        self.results.retain(|&i| TOPICS[i].page != Player);
+    }
     pub(super) fn announcement(&self) -> String {
         self.results.get(self.selected).map_or_else(
             || "No matching setting".to_owned(),
@@ -373,13 +377,23 @@ impl Scratch {
             }
             self.forget_find();
             self.settings = Some(Search::default());
+            #[cfg(feature = "media")]
+            if !self.state.media.enabled.players() {
+                self.settings.as_mut().unwrap().hide_player();
+            }
             return Ok(());
         }
         let Some(find) = self.settings.as_mut() else {
             return Ok(());
         };
         match action {
-            Filter(s) => find.filter(s),
+            Filter(s) => {
+                find.filter(s);
+                #[cfg(feature = "media")]
+                if !self.state.media.enabled.players() {
+                    find.hide_player();
+                }
+            }
             Step(delta) => {
                 find.selected = find
                     .selected

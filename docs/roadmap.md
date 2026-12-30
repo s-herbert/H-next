@@ -52,7 +52,9 @@ Build an offline replayable harness for whole experiences. Design for provider-n
 
 ### Plugin extraction
 
-Binaurals stays first. Tentative next candidates are **Terminal** to test streaming and reconnects, then **Streams** to test generic transport with site-specific resolution. Terminal is user-operated. Character delegation (#15) is separate. Follow with haptics, awareness and its optional classifier, media library, translation and dialogue balloons, FaceFX or screen access as use warrants. Preserve optional library integration and existing catalog IDs where relevant to replay. Record remaining core needs during discovery.
+Binaurals exercises the external SDK. [Media](architecture.md#official-media-plugins) is the first official suite. Verify the local flow with real collections before extending it. Remaining H capabilities include multiple roots, moves and catalog import, folder digests, duration sorting, playlist selection by ID and remote sources. Resolve identity across moves before replaying saved catalog actions.
+
+Tentative next candidates are **Terminal** to test streaming and reconnects, then **Streams** to test generic transport with site-specific resolution. Terminal is user-operated. Character delegation (#15) is separate. Follow with haptics, awareness and its optional classifier, translation and dialogue balloons, FaceFX or screen access as use warrants. Preserve optional library integration and existing catalog IDs where relevant to replay. Record remaining core needs during discovery.
 
 See [feature boundaries](architecture.md#boundaries-by-feature). Local installation precedes remote catalogs. Revisit registry hosting, trusted sources and separation of third-party content after several packages work reliably. Workspace tools remain unassigned.
 

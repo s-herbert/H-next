@@ -15,7 +15,12 @@ use std::{
     sync::Arc,
 };
 mod actions;
-pub use actions::{Displayed, Guard, INSPECT, Snapshot, TRANSPORT, entries};
+mod audio;
+pub(crate) mod library;
+mod suite;
+mod video;
+pub use actions::{Displayed, Guard, Snapshot};
+pub use suite::{Enabled, Member};
 mod deck;
 mod worker;
 use deck::Deck;
@@ -72,6 +77,8 @@ type Schedule = [Option<(u64, Frame)>; LOOKAHEAD];
 
 #[derive(Clone, Default)]
 pub struct View {
+    pub enabled: Enabled,
+    pub problem: Option<&'static str>,
     schedule: Schedule,
     #[cfg(test)]
     pub silent_clock: Option<(Timeline, u64)>,
@@ -105,6 +112,9 @@ impl View {
 }
 #[derive(Default)]
 pub struct Player {
+    members: suite::Members,
+    problem: Option<&'static str>,
+    pub library: library::Catalog,
     actions: actions::Actions,
     call: Option<Id>,
     decks: [Deck; DECKS],
@@ -123,7 +133,9 @@ impl Player {
         let mut decks = std::array::from_fn(|_| Deck::default());
         for (i, deck) in decks.iter_mut().enumerate() {
             deck.bus = VIDEO + i;
-            deck.list = db.playlist(call, i)?;
+            if self.enabled().slot(i) {
+                deck.list = db.playlist(call, i)?;
+            }
             deck.names();
         }
         self.actions.clear();
@@ -153,6 +165,7 @@ impl Player {
         self.retry_at.is_some()
     }
     fn save(&mut self, db: &mut Store) -> Result<()> {
+        self.library.save(db)?;
         if let Some(call) = self.call {
             for (index, deck) in self.decks.iter().enumerate() {
                 if deck.dirty {
@@ -175,6 +188,9 @@ impl Player {
         output: &Output,
         now: u64,
     ) -> Result<()> {
+        if !self.enabled().slot(slot) {
+            return Err(Error::Invalid("Player plugin is disabled"));
+        }
         if Some(call) != self.call {
             return Err(Error::Invalid("The call changed"));
         }
@@ -200,8 +216,16 @@ impl Player {
     pub fn view(&self, controls: &Gates) -> View {
         let video = &self.decks[0];
         View {
+            enabled: self.enabled(),
+            problem: self.problem,
             schedule: Default::default(),
-            decks: std::array::from_fn(|i| self.decks[i].state(controls)),
+            decks: std::array::from_fn(|i| {
+                if self.enabled().slot(i) {
+                    self.decks[i].state(controls)
+                } else {
+                    State::default()
+                }
+            }),
             epoch: video.epoch,
             #[cfg(test)]
             silent_clock: video.silent_clock,
@@ -255,6 +279,11 @@ impl Player {
             }
         }
         self.actions.watch(self.decks[0].epoch);
+        if self.enabled().library && !paused {
+            for (slot, d) in self.decks.iter().enumerate() {
+                self.library.observe(slot, d);
+            }
+        }
         let due = self.retry_at.map_or_else(
             || self.dirty || now.saturating_sub(self.saved) >= 5 * SECOND,
             |at| now >= at,
@@ -269,105 +298,53 @@ impl Player {
         Ok(())
     }
     pub fn context(&self, o: &mut h_call::prompt::Observations, paused: bool, fullscreen: bool) {
-        let video = &self.decks[0];
-        let listening = &self.decks[MUSIC - VIDEO];
-        let ambient = &self.decks[MUSIC - VIDEO + 1..];
-        let clock = format_time;
-        let values = &mut o.values;
-        // H's listening queue is independent of ambient tracks. Preserve
-        // the tag names and expose local titles without the original paths.
-        for (deck, name, list_name) in [
-            (video, "video", "playlist"),
-            (listening, "listening", "queue"),
-        ] {
-            let status = deck.status(paused);
-            if status == "playing" {
-                o.tags.insert(format!("{name}-playing"));
-            }
-            let list = &deck.list;
-            let source = |index| {
-                list.items
-                    .get(index)
-                    .map_or_else(|| "none".to_string(), h_call::media::Item::title)
-            };
-            for (key, value) in [
-                ("status", status.to_owned()),
-                ("source", source(list.selected)),
-                ("upNext", source(list.selected + 1)),
-                (
-                    list_name,
-                    if deck.labels.is_empty() {
-                        "none".to_string()
-                    } else {
-                        deck.labels.join("\n")
-                    },
-                ),
-                ("elapsed", clock(list.position_us)),
-                (
-                    "remaining",
-                    deck.duration
-                        .map_or_else(|| "unknown".to_string(), |t| clock(t - list.position_us)),
-                ),
-            ] {
-                values.insert(format!("{name}.{key}"), value);
-            }
+        if self.enabled().video {
+            video::context(&self.decks[0], o, paused, fullscreen);
         }
-        let list = &video.list;
-        values.insert(
-            "video.fullscreen".into(),
-            (fullscreen && !list.items.is_empty()).to_string(),
-        );
-        if ambient.iter().any(|d| d.status(paused) == "playing") {
-            o.tags.insert("audio-playing".into());
+        if self.enabled().audio {
+            audio::context(&self.decks, o, paused);
         }
-        let mut tracks = vec![];
-        for (index, deck) in ambient.iter().enumerate() {
-            let i = index + 1;
-            if let Some(item) = deck.list.current() {
-                let vol = match deck.list.level {
-                    1000 => "full",
-                    750.. => "med",
-                    _ => "low",
-                };
-                let muted = if deck.list.muted { "muted" } else { vol };
-                let looping = if deck.list.repeat == Repeat::Off {
-                    ""
-                } else {
-                    " [looping]"
-                };
-                let remaining = deck
-                    .duration
-                    .map_or_else(|| "?".into(), |t| clock(t - deck.list.position_us));
-                tracks.push(format!(
-                    "{i}. {}, {muted}, {}, {}/{remaining}{looping}",
-                    deck.status(paused),
-                    item.title(),
-                    clock(deck.list.position_us)
-                ));
-            }
-        }
-        for (key, value) in [
-            (
-                "video.loop",
-                if list.repeat == Repeat::Off {
-                    "off"
-                } else {
-                    "on"
-                }
-                .into(),
-            ),
-            ("audio.trackCount", tracks.len().to_string()),
-            (
-                "audio.tracks",
-                if tracks.is_empty() {
-                    "none".into()
-                } else {
-                    tracks.join("\n")
-                },
-            ),
-        ] {
-            values.insert(key.into(), value);
-        }
+    }
+}
+fn describe(
+    deck: &Deck,
+    name: &str,
+    list_name: &str,
+    o: &mut h_call::prompt::Observations,
+    paused: bool,
+) {
+    let clock = format_time;
+    let values = &mut o.values;
+    let status = deck.status(paused);
+    if status == "playing" {
+        o.tags.insert(format!("{name}-playing"));
+    }
+    let list = &deck.list;
+    let source = |index| {
+        list.items
+            .get(index)
+            .map_or_else(|| "none".to_string(), h_call::media::Item::title)
+    };
+    for (key, value) in [
+        ("status", status.to_owned()),
+        ("source", source(list.selected)),
+        ("upNext", source(list.selected + 1)),
+        (
+            list_name,
+            if deck.labels.is_empty() {
+                "none".to_string()
+            } else {
+                deck.labels.join("\n")
+            },
+        ),
+        ("elapsed", clock(list.position_us)),
+        (
+            "remaining",
+            deck.duration
+                .map_or_else(|| "unknown".to_string(), |t| clock(t - list.position_us)),
+        ),
+    ] {
+        values.insert(format!("{name}.{key}"), value);
     }
 }
 pub fn format_time(us: i64) -> String {

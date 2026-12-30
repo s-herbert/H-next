@@ -7,7 +7,7 @@ mod host;
 mod output;
 mod picture;
 #[cfg(feature = "media")]
-mod player;
+use plugins::media as player;
 mod plugins;
 mod profile;
 mod provider;

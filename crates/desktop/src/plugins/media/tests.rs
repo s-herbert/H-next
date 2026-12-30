@@ -339,3 +339,169 @@ fn an_unsaved_playlist_stays_with_its_call_without_a_retry_every_tick() -> Resul
     assert_eq!(db.playlist(one, 1)?.level, 750);
     Ok(())
 }
+
+#[test]
+fn official_members_retire_independently_and_reopen_silent() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut db = Store::create(&root.path().join("profile.sqlite"))?;
+    let call = db.new_call("local")?;
+    let mut p = Player::installed(&mut db)?;
+    let out = Output::new(Gates::new(), Instant::now());
+    p.open(&db, call)?;
+    let audio = p.owner(Member::Audio).unwrap();
+    let video = p.owner(Member::Video).unwrap();
+    assert_ne!(audio, video);
+    let file = root.path().join("track.wav");
+    p.change(call, 1, Command::Load(vec![file], true), &out, 0)?;
+    let no_video = p.enabled().with(Member::Video, false);
+    assert_eq!(p.configure(&mut db, &out.controls, no_video)?, [video]);
+    assert!(p.view(&out.controls).decks[1].running);
+    assert_eq!(p.entries()[0].key(), "core/audio_controls");
+    let off = no_video.with(Member::Audio, false);
+    assert_eq!(p.configure(&mut db, &out.controls, off)?, [audio]);
+    assert!(!p.active() && p.entries().is_empty() && !p.owns(audio));
+    assert!(p.change(call, 1, Command::Play, &out, 0).is_err());
+    let mut obs = h_call::prompt::Observations::default();
+    p.context(&mut obs, false, false);
+    assert!(obs.values.is_empty() && obs.tags.is_empty());
+    p.leave(&mut db, &out.controls)?;
+    let mut p = Player::installed(&mut db)?;
+    p.open(&db, call)?;
+    assert_eq!(p.enabled(), off);
+    assert!(p.view(&out.controls).decks[1].labels.is_empty());
+    p.configure(&mut db, &out.controls, no_video)?;
+    let state = p.view(&out.controls);
+    assert!(!p.owns(audio) && p.owner(Member::Audio).is_some());
+    assert_eq!(state.decks[1].labels[0], "track.wav");
+    assert!(!state.decks[1].running);
+    Ok(())
+}
+
+#[test]
+fn library_ids_and_ratings_survive_refresh_but_never_retarget_an_old_id() -> Result<()> {
+    use serde_json::json;
+    use std::fs;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("private-root");
+    fs::create_dir_all(root.join("Jazz"))?;
+    let path = root.join("Jazz").join("Rain song.wav");
+    fs::write(&path, "local")?;
+    fs::write(root.join("ignored.txt"), "private")?;
+    let mut db = Store::create(&tmp.path().join("catalog.sqlite"))?;
+    let mut lib = library::Catalog::open(&db)?;
+    lib.replace(&mut db, Some(library::scan(root.clone())?))?;
+    let id = lib.page("", 0).rows[0].0;
+    assert_eq!(lib.resolve(id, false)?, path);
+    assert!(lib.resolve(id, true).is_err());
+    lib.rate(&mut db, id, 4)?;
+    fs::write(root.join("another.mp4"), "video")?;
+    lib.replace(&mut db, Some(library::scan(root.clone())?))?;
+    let mut lib = library::Catalog::open(&db)?;
+    assert_eq!(lib.page("", 0).total, 2);
+    let found = lib.query("search_collection", &json!({"query":"rai JAZ"}))?;
+    assert!(found.contains(&format!("[{id}] audio Jazz/Rain song.wav (4/5)")));
+    assert!(!found.contains("private-root"));
+    assert!(
+        lib.query("search_collection", &json!({"query":"ain"}))?
+            .starts_with("0 results")
+    );
+    assert!(
+        lib.query("list_collection", &json!({"kind":"top_rated"}))?
+            .starts_with("1 results")
+    );
+    assert!(
+        lib.query("browse_collection", &json!({"path":".."}))?
+            .starts_with("0 results")
+    );
+    fs::remove_file(path)?;
+    assert!(lib.resolve(id, false).is_err());
+    lib.replace(&mut db, None)?;
+    lib.replace(&mut db, Some(library::scan(root)?))?;
+    assert!(lib.resolve(id, true).is_err());
+    assert!(lib.page("", 0).rows[0].0 > id);
+    Ok(())
+}
+
+#[test]
+fn catalog_audio_preserves_queue_and_rejects_a_replaced_player_or_index() -> Result<()> {
+    use crate::tools::Offer;
+    use h_call::lane::{Action, Batch};
+    use serde_json::json;
+    let tmp = tempfile::tempdir()?;
+    let mut db = Store::create(&tmp.path().join("test.sqlite"))?;
+    let call = db.new_call("music")?;
+    let mut p = Player::installed(&mut db)?;
+    let mut out = Output::new(Gates::new(), Instant::now());
+    let mut dev = Fake::attach(&mut out, 48000);
+    p.open(&db, call)?;
+    p.configure(&mut db, &out.controls, Enabled::ALL)?;
+    let file = tmp.path().join("song.wav");
+    let mut wav = b"RIFF".to_vec();
+    wav.extend(32_036u32.to_le_bytes());
+    wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    wav.extend(8000u32.to_le_bytes());
+    wav.extend(16000u32.to_le_bytes());
+    wav.extend(b"\x02\0\x10\0data");
+    wav.extend(32000u32.to_le_bytes());
+    wav.resize(32044, 0);
+    std::fs::write(&file, wav)?;
+    p.library
+        .replace(&mut db, Some(library::scan(tmp.path().to_owned())?))?;
+    p.change(call, 1, Command::Load(vec![file], true), &out, 0)?;
+    let action = Action {
+        batch: Batch {
+            session: 1,
+            turn: 1,
+            sequence: 1,
+        },
+        id: 1,
+        scene: None,
+        activation: p.owner(Member::Library).unwrap(),
+    };
+    let route = h_call::prompt::Route {
+        provider: "local".into(),
+        protocol: "chat".into(),
+        transport: Default::default(),
+        websocket: false,
+        endpoint: "http://127.0.0.1:9".parse().unwrap(),
+        model: "offline".into(),
+    };
+    let make_guard = |p: &Player| {
+        p.guard(
+            Offer {
+                tools: Default::default(),
+                media: Default::default(),
+                ordered: true,
+            },
+            &route,
+        )
+        .media
+    };
+    let mut guard = make_guard(&p);
+    let args = json!({"track":"listening","id":1});
+    let cmd = ("play_audio", &args);
+    assert!(p.apply(&mut guard, action, cmd, &out, 0)?.is_none());
+    advance(&mut p, &mut out, &mut dev, &mut db, 500, false)?;
+    assert!(p.receipts(&out.controls, dev.1, false)[0].ok);
+    let state = p.view(&out.controls);
+    assert_eq!(state.decks[1].labels.len(), 2);
+    assert_eq!(state.decks[1].index, 1);
+    assert!(
+        p.library
+            .query("list_collection", &json!({"kind":"recently_watched"}))?
+            .contains("song.wav")
+    );
+    p.configure(
+        &mut db,
+        &out.controls,
+        Enabled::ALL.with(Member::Audio, false),
+    )?;
+    p.configure(&mut db, &out.controls, Enabled::ALL)?;
+    assert!(p.apply(&mut guard, action, cmd, &out, dev.1).is_err());
+    let mut guard = make_guard(&p);
+    p.library
+        .replace(&mut db, Some(library::scan(tmp.path().to_owned())?))?;
+    assert!(p.apply(&mut guard, action, cmd, &out, dev.1).is_err());
+    assert!(!p.active());
+    Ok(())
+}

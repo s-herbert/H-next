@@ -25,6 +25,12 @@ pub struct Entry {
 }
 impl Entry {
     pub fn key(&self) -> String {
+        // Preserve existing preset overrides and global blocks. The ledger
+        // still records the actual official package and fresh activation.
+        #[cfg(feature = "media")]
+        if matches!(self.package.as_str(), "official.audio" | "official.video") {
+            return format!("core/{}", self.spec.name);
+        }
         format!("{}/{}", self.package, self.spec.name)
     }
 }
